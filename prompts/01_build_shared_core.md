@@ -189,6 +189,7 @@ Behavior:
 - Log filename validation errors and continue examining other files.
 - Return the valid `FnameInfo` records in filename order.
 - Do not embed any provider filename regular expression or account-type rule in core.
+- Skip already-preprocessed CSV output files matching _preprocessed.csv (using OUT_SUFFIX), logging the skip at DEBUG rather than passing them to parse_filename.
 
 ## 7. Output filename
 

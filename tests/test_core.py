@@ -271,6 +271,33 @@ class TestAtomicWriteAndPipeline(unittest.TestCase):
             with self.assertRaises(FileValidationError):
                 discover_input_files(missing_dir, cfg, provider.parse_filename, logger)
 
+    def test_discovery_skips_preprocessed_files_without_error(self) -> None:
+        logger = core.setup_logger("DEBUG")
+
+        def dummy_parse(path: Path, cfg: dict, log: logging.Logger) -> core.FnameInfo:
+            if not path.name.startswith("valid_"):
+                raise core.FileValidationError(f"{path.name}: Invalid filename")
+            return core.FnameInfo(
+                path=path,
+                acct_name="Individual",
+                stmt_date="2026-11-20",
+                stmt_time="161500",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_dir = Path(tmpdir)
+            (in_dir / "valid_stmt.csv").write_text("x\n", encoding="utf-8")
+            (
+                in_dir / "Individual-Positions-2026-11-20-161500_Individual_358_preprocessed.csv"
+            ).write_text("x\n", encoding="utf-8")
+
+            with self.assertLogs("positions_preprocessor", level="DEBUG") as cm:
+                found = core.discover_input_files(in_dir, {}, dummy_parse, logger)
+
+        self.assertEqual([f.path.name for f in found], ["valid_stmt.csv"])
+        error_logs = [msg for msg in cm.output if msg.startswith("ERROR:")]
+        self.assertEqual(error_logs, [])
+
     def test_pipeline_per_file_error_continues_and_debug_matches_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir_log, tempfile.TemporaryDirectory() as tmpdir_dbg:
             for base, mode in [(tmpdir_log, "LOG"), (tmpdir_dbg, "DEBUG")]:

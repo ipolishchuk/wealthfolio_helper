@@ -1,81 +1,121 @@
-# Documentation & Deliverables: `preprocess_positions_statements.py`
+# Modular Brokerage Positions Preprocessor — Technical Documentation
 
-Companion documentation for `prompts/preprocess_positions_statements.md` and `preprocess_positions_statements.py`, covering the Section 14 deliverables.
+## 1. Overview
 
-## 1. Architecture Overview
+The **Brokerage Positions Statement Preprocessor** is a modular Python command-line utility that converts raw brokerage CSV position exports into a standardized, clean CSV format suitable for downstream portfolio tracking tools (such as Wealthfolio).
 
-The script is organized as a single-file, functional-procedural pipeline (`preprocess_positions_statements.py`) built exclusively on Python's standard library (`argparse`, `csv`, `dataclasses`, `datetime`, `decimal`, `logging`, `os`, `pathlib`, `re`, `sys`, `tempfile`).
+The application separates provider-independent processing (file discovery, numeric parsing, schema validation, logging, and atomic file writing) from brokerage-specific parsing and transformation rules (filename patterns, statement headers, CSV layout trimming, cash handling, and asset normalization).
 
-### Execution Pipeline
+---
 
-1. **CLI & Logging (`parse_args`, `setup_logger`, `run_pipeline`):**
-   * Parses positional `provider`, optional `work_dir` (defaulting to `Path.cwd()`), and `--verbosity` (`LOG` or `DEBUG`).
-   * Configures a dedicated `logging.Logger` (`preprocess_positions`) routed to `stdout` without altering control flow between `LOG` and `DEBUG`.
-2. **Provider Initialization (`init_provider`, `PROVIDER_CONFIG`):**
-   * Validates the requested provider name against `PROVIDER_CONFIG` and returns its read-only configuration dictionary without storing per-provider or per-file state in module globals.
-3. **File Discovery & Filename Validation (`find_inputs`, `parse_fname`):**
-   * Scans `work_dir / provider` for `.csv` files sorted lexicographically by filename.
-   * Validates each filename against `cfg["fname_pattern"]`, extracts `acct_name`, `stmt_date`, and `stmt_time` into an immutable `FnameInfo` dataclass, and verifies calendar date and `HHMMSS` timestamp validity.
-4. **Per-File Processing (`process_file`):**
-   * Wraps each candidate file in an independent `try ... except FileValidationError` block so structural errors in one statement log an error and never abort subsequent files.
-   * Dispatches provider-specific parsing and row normalization to `schwab_process`, constructs the destination filename via `build_out_path`, skips early if the destination already exists, validates output schema invariants (`validate_output`), and writes atomically (`write_atomic`).
-5. **Schwab-Specific Stage (`schwab_*` procedures):**
-   * `schwab_parse_hdr`: Reconstructs and validates the unquoted first physical line (`Positions for account ... as of HH:MM AM/PM ET, YYYY/MM/DD`) into a `HeaderInfo` dataclass.
-   * `schwab_prepare_cols`: Maps source column headers, ignores trailing or empty filler columns that contain no real values, and verifies required source columns.
-   * `schwab_build_output_cols`: Enforces leading column order (`Date`, `Symbol`, `Quantity`, `Avg Cost`) followed by remaining active columns in original relative order.
-   * `schwab_transform_row` & `schwab_is_bond`: Applies row-level filtering (missing symbol, `excluded_symbols`, worthless equities where `Price == "N/A"`), `$CASH` conversion, bond price normalization (`Price / 100` in `Decimal`), and `Avg Cost` calculation.
+## 2. Repository Layout
 
-## 2. Significant Implementation Decisions
-
-* **Raw Line Read Before CSV Parsing (`read_raw_lines` + `schwab_parse_hdr`):**
-  * Schwab's first line contains an unquoted comma after `ET` (`... as of 05:36 AM ET, 2026/11/18`). Reading physical lines via `splitlines()` first allows `schwab_parse_hdr` to parse line 1 directly with regex before passing all lines to `csv.reader` and slicing `rows[2:-1]`.
-* **Exact `Decimal` Financial Arithmetic (`parse_decimal`, `format_decimal`, `calc_avg_cost`):**
-  * All currency symbols (`$`) and thousands separators (`,`) are stripped prior to `Decimal` conversion.
-  * `format_decimal` uses `normalize()` and fixed-point formatting (`format(normal, "f")`) with trailing zero stripping so numbers never render in scientific notation (e.g., `1E+3`) or `-0`.
-  * `Avg Cost` uses `ROUND_HALF_UP` quantized to `Decimal("0.001")` (at most 3 decimal places without trailing zero padding), returning `""` on missing, invalid, or zero `Quantity` or `Cost Basis`.
-* **Race-Safe Atomic File Creation (`write_atomic`):**
-  * Writes CSV output to a hidden `NamedTemporaryFile` in the target directory, calls `flush()` and `os.fsync()`, and publishes the final file via `os.link(tmp_path, dest_path)`. Because `os.link` fails atomically with `FileExistsError` if another process creates `dest_path` concurrently, existing files cannot be overwritten, and the `finally` block always unlinks the temporary file.
-* **Explicit Separation of File-Level vs. Row-Level Failures:**
-  * Structural issues (empty files, bad headers, filename/header mismatches, duplicate/missing columns, extra non-empty trailing fields in a row) raise `FileValidationError` to abort only that file without producing partial output.
-  * Recoverable data issues (missing `Symbol`, missing/invalid numeric fields, zero `Quantity`) emit warnings (identifying `Symbol` when available) and either skip the unidentifiable row or leave `Avg Cost` blank while preserving the row.
-* **Extensible Dispatch Boundary:**
-  * Adding Fidelity or Interactive Brokers requires only adding a new key to `PROVIDER_CONFIG`, implementing `<provider>_process` and helper routines, and registering the branch in `process_file` without modifying `find_inputs`, `validate_output`, `write_atomic`, or `run_pipeline`.
-
-## 3. Assumptions Made Where Specification Was Ambiguous
-
-1. **Account Name Matching Rule:**
-   * The specification refers to account name/account type agreement between filename (`AAAAA-Positions-...`) and header (`Positions for account AAAAA ...NNN`). The implementation validates exact trimmed string equality (`hdr.acct_name == finfo.acct_name`) rather than restricting values to a closed enum, allowing account names such as `Individual` or `Join` (or custom account labels matching the regex) as long as filename and header agree.
-2. **Row Numbering in Diagnostics:**
-   * Because physical line 1 is the statement description, line 2 is blank, and line 3 is the CSV column header, position data rows begin at physical line 4 (`enumerate(body_rows[1:], start=4)`). Warning and debug logs report 1-based physical line numbers for easier cross-referencing against the raw CSV.
-3. **Empty / Filler Header Columns:**
-   * Trailing commas in Schwab exports create an empty-string header cell at the end of the header row. If all data cells in that column position are empty or match configured missing tokens (`--`, `N/A`, etc.), the column is ignored; if any row contains non-missing data under an empty header, it is rejected as a structural `FileValidationError`.
-4. **Cash Row Market Value Clearing:**
-   * When converting `"Cash & Cash Investments"` to `$CASH`, `Mkt Val (Market Value)` is moved into `Quantity`, `Price` is set to `"1"`, `Avg Cost` is left blank, and the original `Mkt Val (Market Value)` cell is cleared (`""`) to avoid duplicating the balance across columns.
-5. **Output Line Endings & Encoding:**
-   * Input files are decoded with `utf-8-sig` (handling optional UTF-8 BOMs from spreadsheet/broker exports), and normalized CSV outputs are written in standard `utf-8` with `\n` line terminators.
-
-## 4. Test Verification Summary
-
-> **Note:** In accordance with Section 12 (*"Do not claim tests have passed unless they have actually been executed"*), no automated test suite was executed during the generation of this documentation file.
-
-To verify `preprocess_positions_statements.py` locally in your repository, run syntax compilation and a `pytest` suite covering the scenarios below:
-
-### Quick Verification Command
-
-```bash
-python3 -m py_compile preprocess_positions_statements.py && pytest -v
+```text
+positions_preprocessor/
+├── preprocess_positions_statements.py   # CLI entry point
+├── core.py                              # Provider-independent core engine
+├── providers/
+│   ├── __init__.py                      # Provider registry
+│   └── schwab.py                        # Charles Schwab provider implementation
+├── prompts/                             # Self-contained specification prompts
+│   ├── README.md
+│   ├── 01_build_shared_core.md
+│   ├── 02_build_schwab_provider.md
+│   ├── 03_build_cli_and_provider_registry.md
+│   └── 04_tests_integration_and_final_audit.md
+└── tests/                               # Unit and integration test suite
 ```
 
-### Verification Checklist (Section 12 Coverage)
+---
 
-* **CLI & Logging:** `LOG` vs. `DEBUG` output levels; default `work_dir` vs. explicit `work_dir`; unsupported provider exit code `1`.
-* **Filename & Header Consistency:** Valid `Individual` and `Join` filenames; unquoted comma after `ET` in line 1; invalid calendar dates/timestamps; filename vs. header account name and date mismatches.
-* **CSV Structure & Columns:** Insufficient rows (`< 5`); trailing empty filler column with blanks vs. non-missing data; missing required columns; duplicate column names; extra non-empty row fields; leading output column order (`Date, Symbol, Quantity, Avg Cost`).
-* **Row Transformations:**
-  * Missing `Symbol` skipped with warning.
-  * `excluded_symbols` filtering (default `[]` and populated list).
-  * Worthless equities (`Price == "N/A"`) excluded.
-  * `"Cash & Cash Investments"` mapped to `$CASH` with `Quantity = Mkt Val`, `Price = 1`, blank `Avg Cost`, and blank `Mkt Val`.
-  * Qualifying bonds (`Asset Type == "Fixed Income"` and `Description` containing `"US TREASURIES "`) keep `Quantity` unchanged and divide `Price` by `100` using `Decimal` (e.g., `$68.01` -> `0.6801`); non-matching `Fixed Income` and non-bond rows keep `Price` unchanged.
-  * Numeric cleaning (`$`, `,`, `--`, blanks, negatives, `0`) and `Avg Cost` `ROUND_HALF_UP` rounding (`<= 3` decimals, no trailing zeros, blank on zero/missing `Quantity` or `Cost Basis`).
-* **File Safety & Isolation:** Existing destination file skipped (`<INPUT_FILENAME> -- Output file already exists`); atomic `os.link` race-condition handling; temporary file cleanup on simulated write error; failure in one CSV does not block subsequent CSVs.
+## 3. Architecture & Module Responsibilities
+
+### 3.1 `preprocess_positions_statements.py` (CLI Entry Point)
+A thin command-line wrapper built on `argparse`.
+- Parses `provider`, optional `work_dir` (defaults to current working directory), and `--verbosity` (`LOG` or `DEBUG`).
+- Resolves the requested provider module via `providers.get_provider()`.
+- Catches unsupported provider errors cleanly (emitting a concise error message with exit code `1` and no traceback).
+- Invokes `core.run_pipeline()`.
+
+### 3.2 `core.py` (Provider-Independent Core Engine)
+Contains all shared logic and enforces strict provider independence—it never imports provider modules or branches on provider names.
+- **Constants & Data Structures**: Defines `OUT_SUFFIX`, canonical output column names (`Date`, `Symbol`, `Quantity`, `Avg Cost`, `Price`), `CASH_SYMBOL` (`$CASH`), `MISSING_TOKENS`, `FileValidationError`, `FnameInfo`, `HeaderInfo`, and `ProcessedStatement`.
+- **Logging (`setup_logger`)**: Configures standard output logging for `LOG` (concise messages) and `DEBUG` (timestamped diagnostic traces) without duplicating handlers.
+- **Decimal Financial Helpers**:
+  - `is_missing_token`: Case-insensitive matching against blank strings, `MISSING_TOKENS`, and provider-configured tokens.
+  - `parse_decimal`: Strips `$` and `,`, parses finite `Decimal` values, preserves negative signs and zero, and rejects `NaN`/`Infinity`.
+  - `format_decimal`: Formats finite `Decimal` values in plain non-scientific notation, stripping trailing zeros and avoiding `-0`.
+  - `calc_avg_cost`: Computes `Cost Basis / Quantity` using `Decimal`, rounded half-up (`ROUND_HALF_UP`) to at most 3 decimal places (`0.001`). Emits row-level warnings and returns `""` when inputs are missing, invalid, or zero.
+- **Input Discovery (`discover_input_files`)**: Scans `<work_dir>/<Provider>` for `.csv` files sorted lexicographically, ignores `*_preprocessed.csv` files, delegates filename validation to the provider's `parse_filename`, and skips invalid filenames with a warning.
+- **Output Naming & Validation (`build_output_path`, `validate_output_data`)**:
+  - Constructs `<input_stem>_<acct_name>_<last3>_preprocessed.csv` in the same provider directory.
+  - Enforces that the first four columns are `[Date, Symbol, Quantity, Avg Cost]`, `Price` is present, no duplicate column names exist, and every row matches the exact header key set.
+- **Atomic No-Overwrite Writer (`write_csv_atomic_no_overwrite`)**:
+  - Never overwrites an existing output file (logs `<INPUT_FILENAME> -- Output file already exists` and skips).
+  - Writes UTF-8 CSV (`\n` line endings) to a same-directory temporary file, flushes and calls `os.fsync()`, and atomically links it into place via `os.link()` (handling concurrent creation races safely and always cleaning up the temporary file).
+- **Pipeline Orchestration (`run_pipeline`, `process_single_file`)**: Processes each valid file independently so a `FileValidationError` in one file does not halt the batch.
+
+### 3.3 `providers/__init__.py` (Provider Registry)
+- Maps normalized provider names to provider modules (`"schwab"` -> `providers.schwab`).
+- Exposes `get_provider(name: str)` which raises a descriptive `ValueError` listing supported providers when an unknown name is supplied.
+
+### 3.4 `providers/schwab.py` (Charles Schwab Provider)
+Implements the Schwab statement rules and configuration:
+- **Configuration (`get_config`)**: Returns a deep copy of `_SCHWAB_CONFIG` so runtime execution cannot mutate shared defaults.
+- **Filename Validation (`parse_filename`)**: Matches `AAAAA-Positions-YYYY-MM-DD-HHMMSS.csv`, validating calendar date and `%H%M%S` timestamp.
+- **Statement Header Validation (`_parse_header_line`)**: Parses line 1 as raw text (handling the unquoted comma after `ET` and optional enclosing quotes) matching `Positions for account AAAAA ...NNN as of HH:MM AM/PM ET, YYYY/MM/DD`. Cross-checks account name and statement date against the filename.
+- **CSV Structure & Filler Columns (`_parse_csv_records`, `_resolve_columns`)**:
+  - Reads UTF-8 with BOM (`utf-8-sig`).
+  - Trims the 2 leading introductory records and 1 trailing footer record.
+  - Ignores blank/unnamed header columns if all cells in that column contain missing tokens; raises `FileValidationError` if an unnamed column or extra trailing cell contains non-missing data.
+  - Maps `Qty (Quantity)` -> `Quantity`, prepends `Date` and `Avg Cost` alongside `Symbol` and `Quantity`, and preserves remaining source columns in relative order.
+- **Row Transformations (`process_statement`)**:
+  1. **Missing Symbol**: Logs warning and skips row.
+  2. **Configured Exclusions (`excluded_symbols`)**: Exact match after trimming; skipped at `DEBUG`.
+  3. **Worthless Equities**: Rows where `Price == "N/A"` are excluded at `DEBUG`.
+  4. **Cash Positions (`Cash & Cash Investments`)**: Rewritten to `Symbol = "$CASH"`, `Quantity = <Mkt Val>`, `Price = "1"`, `Mkt Val = ""`, `Avg Cost = ""`.
+  5. **Qualifying Bonds**: Identified when `Asset Type == "Fixed Income"` **and** `Description` contains any substring in `bond_substrings` (default `["US TREASURIES "]`). `Price` is divided by `100` using `Decimal`; `Quantity` remains unchanged; `Avg Cost` is `Cost Basis / Quantity`.
+  6. **Standard Positions**: `Price` preserved as-is; `Quantity` normalized via `Decimal`; `Avg Cost` calculated via `core.calc_avg_cost`.
+
+---
+
+## 4. Command-Line Usage
+
+```bash
+python3 preprocess_positions_statements.py <provider> [work_dir] [--verbosity {LOG,DEBUG}]
+```
+
+### Arguments
+| Argument | Required | Default | Description |
+|---|---|---|---|
+| `provider` | Yes | — | Brokerage name (currently `Schwab`). |
+| `work_dir` | No | Current directory (`.`) | Base directory containing `<work_dir>/<Provider>/`. |
+| `--verbosity` | No | `LOG` | Output detail level: `LOG` or `DEBUG`. |
+
+### Exit Codes
+- `0`: Batch completed (includes runs where individual files were skipped or failed file-level validation).
+- `1`: Fatal setup error (unsupported provider, missing/invalid `<work_dir>/<Provider>` directory, or invalid provider configuration).
+
+---
+
+## 5. Adding a New Brokerage Provider
+
+To add support for another brokerage (e.g., `Fidelity`):
+
+1. **Create `providers/fidelity.py`** implementing the `ProviderModule` protocol from `core.py`:
+   - `PROVIDER_NAME = "Fidelity"`
+   - `get_config() -> dict[str, Any]`
+   - `parse_filename(path: Path, cfg: Any, logger: logging.Logger) -> FnameInfo | None`
+   - `process_statement(finfo: FnameInfo, cfg: Any, logger: logging.Logger) -> ProcessedStatement`
+2. **Register the provider** in `providers/__init__.py`:
+   ```python
+   from providers import fidelity, schwab
+
+   _PROVIDERS: dict[str, ModuleType] = {
+       schwab.PROVIDER_NAME.lower(): schwab,
+       fidelity.PROVIDER_NAME.lower(): fidelity,
+   }
+   ```
+3. **Add unit and integration tests** under `tests/` covering filename parsing, header validation, layout quirks, and row transformations.
+
+No modifications to `core.py` or `preprocess_positions_statements.py` are required.

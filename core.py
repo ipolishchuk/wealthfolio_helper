@@ -34,7 +34,6 @@ MISSING_TOKENS = frozenset({"", "--", "N/A", "NA", "NONE", "NULL"})
 LOG_FORMAT_CONCISE = "%(message)s"
 LOG_FORMAT_DEBUG = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
-
 class WriteStatus(str, Enum):
     """Outcome status of an atomic destination write attempt."""
 
@@ -350,6 +349,10 @@ def discover_input_files(
 
     valid_files: list[FnameInfo] = []
     for candidate in csv_candidates:
+        if candidate.stem.lower().endswith(f"_{OUT_SUFFIX.lower()}"):
+            logger.debug("Skipping already preprocessed output file: %s", candidate.name)
+            continue
+
         try:
             parsed = parse_filename(candidate, cfg, logger)
         except FileValidationError as exc:
