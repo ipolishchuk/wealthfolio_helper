@@ -32,24 +32,24 @@ def _make_representative_schwab_csv(
     if include_extra_blank_col:
         cols.append("")
 
-    def fmt_row(cells: list[str]) -> str:
-        padded = list(cells) + ([""] if include_extra_blank_col else [])
-        return ",".join(padded)
-
-    lines = [
-        f"Positions for account {acct_name} ...{last3} as of 04:00 PM ET, {date_slash}",
-        "Positions as of market close.",
-        ",".join(cols),
-        fmt_row(["Cash & Cash Investments", "Cash Sweep", "--", "--", "$1,250.00", "--", "Cash & Cash Investments"]),
-        fmt_row(["912828YV6", "US TREASURIES 1.5% 2028", "20", "92.5", "18500", "1850", "Fixed Income"]),
-        fmt_row(["CORP99", "Corporate Note", "5", "101.25", "506.25", "506.25", "Fixed Income"]),
-        fmt_row(["VTI", "Vanguard Total Stock Market ETF", "10", "290.5", "2905", "2500", "ETF"]),
-        fmt_row(["DEFUNCT", "Cancelled Shares", "50", "N/A", "0", "1000", "Equity"]),
-        "Total,,$34,661.25,,,",
+    data_rows = [
+        ["Cash & Cash Investments", "Cash Sweep", "--", "--", "$1,250.00", "--", "Cash & Cash Investments"],
+        ["912828YV6", "US TREASURIES 1.5% 2028", "20", "92.5", "18500", "1850", "Fixed Income"],
+        ["CORP99", "Corporate Note", "5", "101.25", "506.25", "506.25", "Fixed Income"],
+        ["VTI", "Vanguard Total Stock Market ETF", "10", "290.5", "2905", "2500", "ETF"],
+        ["DEFUNCT", "Cancelled Shares", "50", "N/A", "0", "1000", "Equity"],
     ]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
+    if include_extra_blank_col:
+        data_rows = [row + [""] for row in data_rows]
 
+    with path.open("w", encoding="utf-8", newline="") as f:
+        f.write(f"Positions for account {acct_name} ...{last3} as of 04:00 PM ET, {date_slash}\n")
+        f.write("Positions as of market close.\n")
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(cols)
+        writer.writerows(data_rows)
+        f.write('Total,,"$34,661.25",,,\n')
+    return path
 
 class TestEndToEndCliIntegration(unittest.TestCase):
     def test_end_to_end_schwab_cli_no_overwrite_and_batch_isolation(self) -> None:

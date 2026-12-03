@@ -6,31 +6,30 @@ import inspect
 import logging
 import tempfile
 import unittest
+import csv
 from pathlib import Path
 
 from core import FnameInfo, FileValidationError, setup_logger
 from providers import schwab
 
-
 def _write_schwab_csv(
     path: Path,
-    header_line: str,
-    intro_line: str,
-    col_names: list[str],
+    first_line: str,
+    second_line: str,
+    cols: list[str],
     rows: list[list[str]],
-    footer_line: str = '"Total",""',
+    footer_line: str = "Account Total",
     bom: bool = False,
 ) -> Path:
-    lines = [header_line, intro_line]
-    lines.append(",".join(col_names))
-    for r in rows:
-        lines.append(",".join(r))
-    lines.append(footer_line)
-    content = "\n".join(lines) + "\n"
     encoding = "utf-8-sig" if bom else "utf-8"
-    path.write_text(content, encoding=encoding)
+    with path.open("w", encoding=encoding, newline="") as f:
+        f.write(first_line + "\n")
+        f.write(second_line + "\n")
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(cols)
+        writer.writerows(rows)
+        f.write(footer_line + "\n")
     return path
-
 
 class TestSchwabFilenameAndHeader(unittest.TestCase):
     def setUp(self) -> None:

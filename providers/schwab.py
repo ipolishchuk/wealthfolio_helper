@@ -396,7 +396,7 @@ def process_statement(
             f"and statement header ({header.stmt_date})."
         )
 
-    trimmed_records = _parse_csv_records(lines[1:], fname)
+    trimmed_records = _parse_csv_records(lines, fname)
     header_row = trimmed_records[0]
     data_rows = trimmed_records[1:]
 
