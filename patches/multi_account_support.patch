@@ -1,0 +1,286 @@
+diff --git a/core.py b/core.py
+--- a/core.py
++++ b/core.py
+@@ -83,6 +83,7 @@
+     last3: str
+     stmt_date: str
+     stmt_time: str
++    acct_suffix: str | None = None
+ 
+ 
+ @dataclass
+@@ -381,9 +382,19 @@
+ 
+ 
+ def build_output_path(finfo: FnameInfo, header: HeaderInfo) -> Path:
+-    """Build destination CSV path alongside the input file using header account and last3."""
++    """Build destination CSV path alongside the input file using header account and suffix."""
+     stem = finfo.path.stem
+-    out_name = f"{stem}_{header.acct_name}_{header.last3}_{OUT_SUFFIX}.csv"
++    acct_segment = "_".join(header.acct_name.replace("/", " ").replace("\\", " ").split())
++    suffix = (header.acct_suffix or "").strip() or header.last3.strip()
++    if not acct_segment:
++        raise FileValidationError(
++            f"{finfo.path.name}: Account name cannot be empty in output filename."
++        )
++    if not suffix:
++        raise FileValidationError(
++            f"{finfo.path.name}: Account suffix cannot be empty in output filename."
++        )
++    out_name = f"{stem}_{acct_segment}_{suffix}_{OUT_SUFFIX}.csv"
+     return finfo.path.parent / out_name
+ 
+ 
+@@ -530,6 +541,46 @@
+                 )
+ 
+ 
++def _prepare_statements(
++    finfo: FnameInfo,
++    statements: Sequence[ProcessedStatement],
++    logger: logging.Logger,
++) -> list[tuple[ProcessedStatement, Path, list[str] | None]]:
++    """Validate statement objects, destination uniqueness, and output schemas prior to writing."""
++    input_name = finfo.path.name
++    seen_paths: set[Path] = set()
++    prepared: list[tuple[ProcessedStatement, Path, list[str] | None]] = []
++
++    for processed in statements:
++        if not isinstance(processed, ProcessedStatement):
++            raise FileValidationError(
++                f"{input_name}: Provider did not return a ProcessedStatement."
++            )
++
++        dest_path = build_output_path(finfo, processed.header)
++        logger.debug("Computed destination path for %s: %s", input_name, dest_path)
++
++        if dest_path in seen_paths:
++            raise FileValidationError(
++                f"{input_name}: Duplicate output destination path generated: {dest_path.name}"
++            )
++        seen_paths.add(dest_path)
++
++        if dest_path.exists():
++            prepared.append((processed, dest_path, None))
++            continue
++
++        ordered_cols = validate_output_data(
++            columns=processed.columns,
++            rows=processed.rows,
++            filename=input_name,
++            logger=logger,
++        )
++        prepared.append((processed, dest_path, ordered_cols))
++
++    return prepared
++
++
+ def process_single_file(
+     finfo: FnameInfo,
+     provider_module: ProviderModule,
+@@ -540,39 +591,50 @@
+     input_name = finfo.path.name
+     logger.debug("Processing file %s", finfo.path)
+ 
+-    processed = provider_module.process_statement(finfo, cfg, logger)
+-    if not isinstance(processed, ProcessedStatement):
+-        raise FileValidationError(
+-            f"{input_name}: Provider process_statement did not return a ProcessedStatement."
+-        )
+-
+-    dest_path = build_output_path(finfo, processed.header)
+-    logger.debug("Computed destination path for %s: %s", input_name, dest_path)
+-
+-    if dest_path.exists():
+-        logger.info("%s -- Output file already exists", input_name)
+-        logger.debug("Skipping existing destination prior to validation/write: %s", dest_path)
+-        return WriteStatus.SKIPPED_EXISTS
+-
+-    ordered_cols = validate_output_data(
+-        columns=processed.columns,
+-        rows=processed.rows,
+-        filename=input_name,
+-        logger=logger,
+-    )
+-
+-    status = write_csv_atomic_no_overwrite(
+-        dest_path=dest_path,
+-        columns=ordered_cols,
+-        rows=processed.rows,
+-        input_filename=input_name,
+-        logger=logger,
+-    )
+-
+-    if status == WriteStatus.WRITTEN:
++    multi_fn = getattr(provider_module, "process_statements", None)
++    if callable(multi_fn):
++        statements = multi_fn(finfo, cfg, logger)
++        if not isinstance(statements, Sequence) or isinstance(statements, (str, bytes)):
++            raise FileValidationError(
++                f"{input_name}: Provider process_statements did not return a sequence of ProcessedStatement."
++            )
++        if not statements:
++            raise FileValidationError(
++                f"{input_name}: Provider process_statements returned no account statements."
++            )
++    else:
++        processed = provider_module.process_statement(finfo, cfg, logger)
++        statements = [processed]
++
++    prepared = _prepare_statements(finfo, statements, logger)
++
++    any_written = False
++    logged_skip = False
++    for processed, dest_path, ordered_cols in prepared:
++        if ordered_cols is None:
++            if not logged_skip:
++                logger.info("%s -- Output file already exists", input_name)
++                logged_skip = True
++            logger.debug("Skipping existing destination prior to validation/write: %s", dest_path)
++            continue
++
++        status = write_csv_atomic_no_overwrite(
++            dest_path=dest_path,
++            columns=ordered_cols,
++            rows=processed.rows,
++            input_filename=input_name,
++            logger=logger,
++        )
++        if status == WriteStatus.WRITTEN:
++            any_written = True
++        elif status == WriteStatus.SKIPPED_EXISTS:
++            logged_skip = True
++
++    if any_written:
+         logger.info("%s", input_name)
+-
+-    return status
++        return WriteStatus.WRITTEN
++
++    return WriteStatus.SKIPPED_EXISTS
+ 
+ 
+ def run_pipeline(provider_module: ProviderModule, work_dir: Path, verbosity: str) -> int:
+@@ -587,8 +649,13 @@
+     get_config_fn = getattr(provider_module, "get_config", None)
+     parse_filename_fn = getattr(provider_module, "parse_filename", None)
+     process_statement_fn = getattr(provider_module, "process_statement", None)
+-
+-    if not callable(get_config_fn) or not callable(parse_filename_fn) or not callable(process_statement_fn):
++    process_statements_fn = getattr(provider_module, "process_statements", None)
++
++    if (
++        not callable(get_config_fn)
++        or not callable(parse_filename_fn)
++        or (not callable(process_statement_fn) and not callable(process_statements_fn))
++    ):
+         logger.error("Provider %r is missing required callable attributes.", provider_name)
+         return 1
+ 
+diff --git a/preprocess_positions_statements.py b/preprocess_positions_statements.py
+--- a/preprocess_positions_statements.py
++++ b/preprocess_positions_statements.py
+@@ -19,7 +19,7 @@
+     )
+     parser.add_argument(
+         "provider",
+-        help="Brokerage provider name (supported: Schwab).",
++        help="Brokerage provider name (e.g., Schwab, Fidelity).",
+     )
+     parser.add_argument(
+         "work_dir",
+diff --git a/prompts/01_build_shared_core.md b/prompts/01_build_shared_core.md
+--- a/prompts/01_build_shared_core.md
++++ b/prompts/01_build_shared_core.md
+@@ -83,6 +83,7 @@
+     last3: str
+     stmt_date: str
+     stmt_time: str
++    acct_suffix: str | None = None
+ 
+ @dataclass
+ class ProcessedStatement:
+@@ -197,12 +198,12 @@
+ 
+ For a valid input file, construct:
+ 
+-`INPUT_FILENAME_WITHOUT_EXTENSION_ACCOUNT_TYPE_LAST3_preprocessed.csv`
++`INPUT_FILENAME_WITHOUT_EXTENSION_ACCOUNT_TYPE_SUFFIX_preprocessed.csv`
+ 
+ Where:
+ - The input filename stem is retained exactly.
+-- Account type comes from the parsed statement header.
+-- `LAST3` comes from the parsed statement header.
++- Account type comes from the parsed statement header, with whitespace runs and path separators (`/` and `\`) normalized to `_` in the filename.
++- `SUFFIX` comes from `header.acct_suffix` when non-empty after trimming, otherwise `header.last3`.
+ - `OUT_SUFFIX` is the application constant.
+ 
+ Place the output in the same provider directory as the input file.
+@@ -254,13 +255,11 @@
+ Implement a generic function that processes one `FnameInfo` using the supplied provider module and configuration.
+ 
+ Sequence:
+-1. Call the provider's `process_statement(finfo, cfg, logger)`.
+-2. Obtain its `ProcessedStatement`.
+-3. Build the destination path using the generic output naming rule.
+-4. If the destination already exists, skip and log the exact skip message.
+-5. Validate the output columns and rows.
+-6. Write atomically without overwriting.
+-7. Log the input filename after successful processing.
++1. If the provider defines `process_statements(finfo, cfg, logger)`, call it to obtain a non-empty sequence of `ProcessedStatement` objects (for multi-account aggregated files); otherwise call `process_statement(finfo, cfg, logger)` to obtain a single `ProcessedStatement`.
++2. Before writing any output file, build all destination paths, verify there are no duplicate destination paths within the same input file, and validate output columns and rows for every non-existing destination so a file-level validation error produces no partial outputs.
++3. For each destination that already exists, skip it and log the exact skip message (at most once per input file at `LOG` level, with per-destination details at `DEBUG`).
++4. Write all validated non-existing outputs atomically without overwriting.
++5. Log the input filename after at least one output file is written.
+ 
+ The provider module is responsible for provider-specific parsing, structural validation, and transformations. Core is responsible for generic output validation and writing.
+ 
+@@ -282,7 +281,7 @@
+ - Treat configuration as read-only.
+ - Input directory is `work_dir / provider_name`.
+ - Discover valid input files using `provider_module.parse_filename`.
+-- Process each file independently using `provider_module.process_statement`.
++- Process each file independently using `provider_module.process_statements` (when provided) or `provider_module.process_statement`.
+ - Catch and log per-file `FileValidationError` and continue.
+ - Return a nonzero status for fatal setup errors such as unsupported provider/invalid input directory; otherwise return zero after the batch, even if individual files failed, matching the current batch-processing behavior.
+ 
+diff --git a/prompts/04_tests_integration_and_final_audit.md b/prompts/04_tests_integration_and_final_audit.md
+--- a/prompts/04_tests_integration_and_final_audit.md
++++ b/prompts/04_tests_integration_and_final_audit.md
+@@ -218,7 +218,7 @@
+ - Candidate CSV files are sorted by filename.
+ - Invalid candidate filenames are reported and skipped.
+ - Each file is processed independently.
+-- Output file naming uses input stem, statement-header account type, last three account digits, and `_preprocessed.csv`.
++- Output file naming uses input stem, statement-header account type (with whitespace and path separators normalized to `_`), account suffix (`acct_suffix` when non-empty, otherwise `last3`), and `_preprocessed.csv`.
+ - Existing outputs are never overwritten.
+ - Output is written atomically using a same-directory temporary file and a no-replace final creation operation.
+ - A file-level error produces no output for that file and does not stop the batch.
+diff --git a/prompts/05_build_fidelity_provider.md b/prompts/05_build_fidelity_provider.md
+--- a/prompts/05_build_fidelity_provider.md
++++ b/prompts/05_build_fidelity_provider.md
+@@ -27,11 +27,11 @@
+ def parse_filename(path: Path, cfg: dict, logger: logging.Logger) -> FnameInfo:
+     ...
+ 
+-def process_statement(
++def process_statements(
+     finfo: FnameInfo,
+     cfg: dict,
+     logger: logging.Logger,
+-) -> ProcessedStatement:
++) -> list[ProcessedStatement]:
+     ...
+ ```
+ 
+@@ -148,8 +148,8 @@
+ - Extract the account's `Account name` and the last four characters/digits (`last4`) of `Account number` (stripping non-alphanumeric/whitespace characters if needed so `last4` is clean for filenames; raise `FileValidationError` if fewer than 4 alphanumeric characters remain or if `Account number` / `Account name` is missing on a position row).
+ - Produce one output dataset per account so that output files follow:
+   `<input_stem>_<acct_name>_<last4>_preprocessed.csv`
+-  (for example, `Portfolio_Positions_Dec-03-2026_Individual_7358_preprocessed.csv`).
+-- Clearly document and handle how multi-account output is emitted alongside `core.py`'s single-`ProcessedStatement` per-`FnameInfo` contract (for example, via a small, provider-agnostic multi-statement hook in `core.py` such as `process_statements` / `list[ProcessedStatement]` support, so `core.py` handles validation, no-overwrite checks, and atomic writing for every account in the file).
++  (for example, `Portfolio_Positions_Dec-03-2026_Individual_7358_preprocessed.csv`), with whitespace and path separators in `<acct_name>` normalized to `_` by `core.build_output_path`.
++- Emit one `ProcessedStatement` per account from `process_statements(...)`, setting `HeaderInfo(acct_name=..., last3=last4[-3:], stmt_date=..., stmt_time=..., acct_suffix=last4)` so `core.py` handles filename normalization, duplicate-destination detection, pre-write validation, no-overwrite checks, and atomic writing for every account in the file.
+ 
+ ## 6. Empty or blank header columns
+ 

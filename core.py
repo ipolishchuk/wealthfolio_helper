@@ -83,6 +83,7 @@ class HeaderInfo:
     last3: str
     stmt_date: str
     stmt_time: str
+    acct_suffix: str | None = None
 
 
 @dataclass
@@ -381,9 +382,19 @@ def discover_input_files(
 
 
 def build_output_path(finfo: FnameInfo, header: HeaderInfo) -> Path:
-    """Build destination CSV path alongside the input file using header account and last3."""
+    """Build destination CSV path alongside the input file using header account and suffix."""
     stem = finfo.path.stem
-    out_name = f"{stem}_{header.acct_name}_{header.last3}_{OUT_SUFFIX}.csv"
+    acct_segment = "_".join(header.acct_name.replace("/", " ").replace("\\", " ").split())
+    suffix = (header.acct_suffix or "").strip() or header.last3.strip()
+    if not acct_segment:
+        raise FileValidationError(
+            f"{finfo.path.name}: Account name cannot be empty in output filename."
+        )
+    if not suffix:
+        raise FileValidationError(
+            f"{finfo.path.name}: Account suffix cannot be empty in output filename."
+        )
+    out_name = f"{stem}_{acct_segment}_{suffix}_{OUT_SUFFIX}.csv"
     return finfo.path.parent / out_name
 
 
@@ -530,6 +541,46 @@ def write_csv_atomic_no_overwrite(
                 )
 
 
+def _prepare_statements(
+    finfo: FnameInfo,
+    statements: Sequence[ProcessedStatement],
+    logger: logging.Logger,
+) -> list[tuple[ProcessedStatement, Path, list[str] | None]]:
+    """Validate statement objects, destination uniqueness, and output schemas prior to writing."""
+    input_name = finfo.path.name
+    seen_paths: set[Path] = set()
+    prepared: list[tuple[ProcessedStatement, Path, list[str] | None]] = []
+
+    for processed in statements:
+        if not isinstance(processed, ProcessedStatement):
+            raise FileValidationError(
+                f"{input_name}: Provider did not return a ProcessedStatement."
+            )
+
+        dest_path = build_output_path(finfo, processed.header)
+        logger.debug("Computed destination path for %s: %s", input_name, dest_path)
+
+        if dest_path in seen_paths:
+            raise FileValidationError(
+                f"{input_name}: Duplicate output destination path generated: {dest_path.name}"
+            )
+        seen_paths.add(dest_path)
+
+        if dest_path.exists():
+            prepared.append((processed, dest_path, None))
+            continue
+
+        ordered_cols = validate_output_data(
+            columns=processed.columns,
+            rows=processed.rows,
+            filename=input_name,
+            logger=logger,
+        )
+        prepared.append((processed, dest_path, ordered_cols))
+
+    return prepared
+
+
 def process_single_file(
     finfo: FnameInfo,
     provider_module: ProviderModule,
@@ -540,39 +591,50 @@ def process_single_file(
     input_name = finfo.path.name
     logger.debug("Processing file %s", finfo.path)
 
-    processed = provider_module.process_statement(finfo, cfg, logger)
-    if not isinstance(processed, ProcessedStatement):
-        raise FileValidationError(
-            f"{input_name}: Provider process_statement did not return a ProcessedStatement."
+    multi_fn = getattr(provider_module, "process_statements", None)
+    if callable(multi_fn):
+        statements = multi_fn(finfo, cfg, logger)
+        if not isinstance(statements, Sequence) or isinstance(statements, (str, bytes)):
+            raise FileValidationError(
+                f"{input_name}: Provider process_statements did not return a sequence of ProcessedStatement."
+            )
+        if not statements:
+            raise FileValidationError(
+                f"{input_name}: Provider process_statements returned no account statements."
+            )
+    else:
+        processed = provider_module.process_statement(finfo, cfg, logger)
+        statements = [processed]
+
+    prepared = _prepare_statements(finfo, statements, logger)
+
+    any_written = False
+    logged_skip = False
+    for processed, dest_path, ordered_cols in prepared:
+        if ordered_cols is None:
+            if not logged_skip:
+                logger.info("%s -- Output file already exists", input_name)
+                logged_skip = True
+            logger.debug("Skipping existing destination prior to validation/write: %s", dest_path)
+            continue
+
+        status = write_csv_atomic_no_overwrite(
+            dest_path=dest_path,
+            columns=ordered_cols,
+            rows=processed.rows,
+            input_filename=input_name,
+            logger=logger,
         )
+        if status == WriteStatus.WRITTEN:
+            any_written = True
+        elif status == WriteStatus.SKIPPED_EXISTS:
+            logged_skip = True
 
-    dest_path = build_output_path(finfo, processed.header)
-    logger.debug("Computed destination path for %s: %s", input_name, dest_path)
-
-    if dest_path.exists():
-        logger.info("%s -- Output file already exists", input_name)
-        logger.debug("Skipping existing destination prior to validation/write: %s", dest_path)
-        return WriteStatus.SKIPPED_EXISTS
-
-    ordered_cols = validate_output_data(
-        columns=processed.columns,
-        rows=processed.rows,
-        filename=input_name,
-        logger=logger,
-    )
-
-    status = write_csv_atomic_no_overwrite(
-        dest_path=dest_path,
-        columns=ordered_cols,
-        rows=processed.rows,
-        input_filename=input_name,
-        logger=logger,
-    )
-
-    if status == WriteStatus.WRITTEN:
+    if any_written:
         logger.info("%s", input_name)
+        return WriteStatus.WRITTEN
 
-    return status
+    return WriteStatus.SKIPPED_EXISTS
 
 
 def run_pipeline(provider_module: ProviderModule, work_dir: Path, verbosity: str) -> int:
@@ -587,8 +649,13 @@ def run_pipeline(provider_module: ProviderModule, work_dir: Path, verbosity: str
     get_config_fn = getattr(provider_module, "get_config", None)
     parse_filename_fn = getattr(provider_module, "parse_filename", None)
     process_statement_fn = getattr(provider_module, "process_statement", None)
+    process_statements_fn = getattr(provider_module, "process_statements", None)
 
-    if not callable(get_config_fn) or not callable(parse_filename_fn) or not callable(process_statement_fn):
+    if (
+        not callable(get_config_fn)
+        or not callable(parse_filename_fn)
+        or (not callable(process_statement_fn) and not callable(process_statements_fn))
+    ):
         logger.error("Provider %r is missing required callable attributes.", provider_name)
         return 1
 

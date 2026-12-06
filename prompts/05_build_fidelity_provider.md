@@ -27,11 +27,11 @@ def get_config() -> dict:
 def parse_filename(path: Path, cfg: dict, logger: logging.Logger) -> FnameInfo:
     ...
 
-def process_statement(
+def process_statements(
     finfo: FnameInfo,
     cfg: dict,
     logger: logging.Logger,
-) -> ProcessedStatement:
+) -> list[ProcessedStatement]:
     ...
 ```
 
@@ -148,8 +148,8 @@ For each distinct account present in the file:
 - Extract the account's `Account name` and the last four characters/digits (`last4`) of `Account number` (stripping non-alphanumeric/whitespace characters if needed so `last4` is clean for filenames; raise `FileValidationError` if fewer than 4 alphanumeric characters remain or if `Account number` / `Account name` is missing on a position row).
 - Produce one output dataset per account so that output files follow:
   `<input_stem>_<acct_name>_<last4>_preprocessed.csv`
-  (for example, `Portfolio_Positions_Dec-03-2026_Individual_7358_preprocessed.csv`).
-- Clearly document and handle how multi-account output is emitted alongside `core.py`'s single-`ProcessedStatement` per-`FnameInfo` contract (for example, via a small, provider-agnostic multi-statement hook in `core.py` such as `process_statements` / `list[ProcessedStatement]` support, so `core.py` handles validation, no-overwrite checks, and atomic writing for every account in the file).
+  (for example, `Portfolio_Positions_Dec-03-2026_Individual_7358_preprocessed.csv`), with whitespace and path separators in `<acct_name>` normalized to `_` by `core.build_output_path`.
+- Emit one `ProcessedStatement` per account from `process_statements(...)`, setting `HeaderInfo(acct_name=..., last3=last4[-3:], stmt_date=..., stmt_time=..., acct_suffix=last4)` so `core.py` handles filename normalization, duplicate-destination detection, pre-write validation, no-overwrite checks, and atomic writing for every account in the file.
 
 ## 6. Empty or blank header columns
 

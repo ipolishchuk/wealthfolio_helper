@@ -218,7 +218,7 @@ The modular implementation must preserve these application behaviors:
 - Candidate CSV files are sorted by filename.
 - Invalid candidate filenames are reported and skipped.
 - Each file is processed independently.
-- Output file naming uses input stem, statement-header account type, last three account digits, and `_preprocessed.csv`.
+- Output file naming uses input stem, statement-header account type (with whitespace and path separators normalized to `_`), account suffix (`acct_suffix` when non-empty, otherwise `last3`), and `_preprocessed.csv`.
 - Existing outputs are never overwritten.
 - Output is written atomically using a same-directory temporary file and a no-replace final creation operation.
 - A file-level error produces no output for that file and does not stop the batch.

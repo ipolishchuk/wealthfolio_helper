@@ -83,6 +83,7 @@ class HeaderInfo:
     last3: str
     stmt_date: str
     stmt_time: str
+    acct_suffix: str | None = None
 
 @dataclass
 class ProcessedStatement:
@@ -197,12 +198,12 @@ Implement a generic output-path function.
 
 For a valid input file, construct:
 
-`INPUT_FILENAME_WITHOUT_EXTENSION_ACCOUNT_TYPE_LAST3_preprocessed.csv`
+`INPUT_FILENAME_WITHOUT_EXTENSION_ACCOUNT_TYPE_SUFFIX_preprocessed.csv`
 
 Where:
 - The input filename stem is retained exactly.
-- Account type comes from the parsed statement header.
-- `LAST3` comes from the parsed statement header.
+- Account type comes from the parsed statement header, with whitespace runs and path separators (`/` and `\`) normalized to `_` in the filename.
+- `SUFFIX` comes from `header.acct_suffix` when non-empty after trimming, otherwise `header.last3`.
 - `OUT_SUFFIX` is the application constant.
 
 Place the output in the same provider directory as the input file.
@@ -254,13 +255,11 @@ Do not silently fall back to an unsafe overwrite operation if the no-replace ope
 Implement a generic function that processes one `FnameInfo` using the supplied provider module and configuration.
 
 Sequence:
-1. Call the provider's `process_statement(finfo, cfg, logger)`.
-2. Obtain its `ProcessedStatement`.
-3. Build the destination path using the generic output naming rule.
-4. If the destination already exists, skip and log the exact skip message.
-5. Validate the output columns and rows.
-6. Write atomically without overwriting.
-7. Log the input filename after successful processing.
+1. If the provider defines `process_statements(finfo, cfg, logger)`, call it to obtain a non-empty sequence of `ProcessedStatement` objects (for multi-account aggregated files); otherwise call `process_statement(finfo, cfg, logger)` to obtain a single `ProcessedStatement`.
+2. Before writing any output file, build all destination paths, verify there are no duplicate destination paths within the same input file, and validate output columns and rows for every non-existing destination so a file-level validation error produces no partial outputs.
+3. For each destination that already exists, skip it and log the exact skip message (at most once per input file at `LOG` level, with per-destination details at `DEBUG`).
+4. Write all validated non-existing outputs atomically without overwriting.
+5. Log the input filename after at least one output file is written.
 
 The provider module is responsible for provider-specific parsing, structural validation, and transformations. Core is responsible for generic output validation and writing.
 
@@ -282,7 +281,7 @@ Behavior:
 - Treat configuration as read-only.
 - Input directory is `work_dir / provider_name`.
 - Discover valid input files using `provider_module.parse_filename`.
-- Process each file independently using `provider_module.process_statement`.
+- Process each file independently using `provider_module.process_statements` (when provided) or `provider_module.process_statement`.
 - Catch and log per-file `FileValidationError` and continue.
 - Return a nonzero status for fatal setup errors such as unsupported provider/invalid input directory; otherwise return zero after the batch, even if individual files failed, matching the current batch-processing behavior.
 
