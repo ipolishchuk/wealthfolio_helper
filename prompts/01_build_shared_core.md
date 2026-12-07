@@ -154,6 +154,14 @@ Matching missing tokens must be case-insensitive after trimming.
 - Do not turn a real zero into a blank.
 - Avoid returning `-0`; format it as `0`.
 
+### `is_valid_cusip(value)`
+
+Return `True` only when `value` (after trimming whitespace and uppercasing) is a valid 9-character CUSIP:
+- Exactly 9 characters.
+- First 8 characters are alphanumeric (`0-9`, `A-Z`) or valid CUSIP special symbols (`*`, `@`, `#`).
+- Ninth character is a numeric digit (`0-9`) matching the standard CUSIP Mod-10 check-digit algorithm.
+- Return `False` for `None`, wrong lengths, invalid characters, or check-digit mismatches.
+
 ### `calc_avg_cost(cost_basis, quantity, fname, symbol, row_num, logger)`
 
 Calculate:

@@ -69,6 +69,7 @@ Use the prompt that governs the part being changed:
 - Schwab filename/header rules, Schwab CSV parsing, Schwab column handling, cash treatment, worthless-equity filtering, or Bond normalization: **Prompt 2**.
 - CLI arguments, provider selection, or provider registration: **Prompt 3**.
 - Regression tests, integration checks, or a full requirements audit: **Prompt 4**.
+- Shared calculations, numeric parsing, CUSIP validation, generic CSV workflow, logging, output validation, or safe writing: **Prompt 1**.
 
 For any change that could affect more than one module, first update the relevant implementation prompt(s), then run Prompt 4 against the complete project. Do not ask the model to rewrite unrelated modules. Require complete contents of changed files, not patches alone, and require actual test results.
 

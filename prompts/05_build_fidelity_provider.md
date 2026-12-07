@@ -45,6 +45,7 @@ The provider module is responsible for all Fidelity-specific:
 - Cash identification (money market and FDIC-insured deposit sweep positions).
 - Excluded-symbol filtering.
 - Worthless-position / non-position filtering if applicable.
+- Bond identification (using `core.is_valid_cusip` and configured Description substrings) and Bond price/average-cost normalization.
 - Fidelity row transformations and column ordering.
 
 ## 2. Fidelity provider configuration
@@ -78,6 +79,9 @@ Include at least these settings:
         "FDIC-INSURED DEPOSIT SWEEP",
     ],
     "sweep_symbol_prefix": "CORE",
+    "bond_substrings": ["UNITED STATES TREAS "],
+    "bond_price_divisor": Decimal("100"),
+    "bond_case_insensitive": False,
     "missing_tokens": ["--", "N/A", "n/a"],
 }
 ```
@@ -203,7 +207,8 @@ Process each position row independently, in this logical order:
 5. Build the base output record by copying source fields into the output schema.
 6. Set the statement `Date` and normalized `Symbol`.
 7. Handle cash rows (money market and FDIC-insured deposit sweep).
-8. For all other positions, parse/format `Quantity`, copy/format `Average cost basis` directly into `Avg Cost` (without recalculating from `Cost basis total` / `Quantity`), and retain `Last price` (or `Price`) and other non-ignored fields.
+8. Identify and normalize qualifying Bonds.
+9. For all other non-Bond, non-cash positions, parse/format `Quantity`, copy/format `Average cost basis` directly into `Avg Cost` (without recalculating from `Cost basis total` / `Quantity`), and retain `Last price` (or `Price`) and other non-ignored fields.
 
 Warnings should include the `Symbol` whenever possible, the account identifier, and the source row number.
 
@@ -231,9 +236,25 @@ Transform a cash row as follows:
 - If `Current value` is missing or invalid, leave `Quantity` blank and issue a warning.
 - Log the conversion at DEBUG.
 
-### 9.3 Non-cash positions
+### 9.3 Bond identification and normalization
 
-For positions that are not cash:
+Identify a qualifying Fidelity Bond when **both** conditions are true:
+1. `Symbol` is a valid 9-character CUSIP (validated via shared `core.is_valid_cusip`).
+2. `Description` contains at least one configured substring from `cfg["bond_substrings"]` (by default `["UNITED STATES TREAS "]`) anywhere in the text.
+
+Matching rules:
+- Case sensitivity is controlled by `cfg["bond_case_insensitive"]` (defaults to `False` for exact/case-sensitive matching).
+- Non-qualifying rows—such as a valid CUSIP without a matching Description, or a non-CUSIP symbol whose Description happens to contain the substring—are left untouched as ordinary positions.
+
+Transform a qualifying Bond row as follows:
+- **Quantity (Unchanged):** Keep the numeric value as-is without any multiplier or divisor, parsing and formatting it via `parse_decimal` and `format_decimal` to strip `$` and commas.
+- **Price (Divided by 100):** Convert Fidelity's per-$100 face-value price into a fraction of 1 by dividing by `cfg["bond_price_divisor"]` (`Decimal("100")`) using exact `Decimal` arithmetic (for example, `68.01` becomes `0.6801`). Do not apply unnecessary rounding or truncation. If `Last price` is missing or invalid, log a warning and preserve the raw price string.
+- **Avg Cost (`Cost basis total / Quantity`):** Call `core.calc_avg_cost()` using `Cost basis total` and the unchanged `Quantity`, rounding to at most 3 decimal places (`ROUND_HALF_UP`) without trailing zeros. If `Quantity` is missing, invalid, or zero—or `Cost basis total` is missing/invalid—log a warning and leave `Avg Cost` blank.
+- **Diagnostics:** Log the original and normalized `Quantity`, `Price`, `Cost basis total`, and `Avg Cost` at `DEBUG` level.
+
+### 9.4 Non-Bond, non-cash positions
+
+For positions that are neither cash nor qualifying Bonds:
 - Parse and format `Quantity` using shared `parse_decimal` and `format_decimal`.
 - Use `Average cost basis` directly for `Avg Cost` (parse/format cleanly with `parse_decimal` / `format_decimal` when numeric, leaving blank `""` if missing/token like `--` or `N/A`, and never recalculating from `Cost basis total` / `Quantity`).
 - Preserve `Last price` (or `Price`) and other non-cash fields without inventing replacement values.
@@ -328,7 +349,14 @@ Create `tests/test_fidelity.py` covering:
   - Sweep cash detected via `Description == "FDIC-INSURED DEPOSIT SWEEP"` and `Symbol` starting with `CORE` (e.g., `CORE**`).
   - Cash row transformed to `$CASH`, `Quantity` set from `Current value`, `Price` set to `"1"`, `Current value` cleared to `""`, and `Avg Cost` set to `""`.
   - Missing/invalid cash `Current value` leaves `Quantity` blank and logs a warning.
-- **Non-cash positions and output column order**:
+- **Bond identification and normalization**:
+  - Valid 9-character CUSIP + matching `Description` substring (`"UNITED STATES TREAS "`) qualifies as a Bond.
+  - Non-CUSIP symbol with matching Description, or valid CUSIP without matching Description, does not qualify and remains an ordinary position.
+  - Case-sensitive (`bond_case_insensitive=False`) and case-insensitive (`bond_case_insensitive=True`) matching behavior.
+  - Bond `Quantity` remains unchanged (formatted without `$` or commas).
+  - Bond `Price` is divided by `100` using `Decimal` without precision loss (e.g., `68.01` -> `0.6801`); invalid/missing Bond Price logs a warning and preserves raw price.
+  - Bond `Avg Cost` is computed via `core.calc_avg_cost(Cost basis total, Quantity)` (rounded half-up to at most 3 decimal places), rather than copying `Average cost basis`.
+- **Non-Bond, non-cash positions and output column order**:
   - First four columns are strictly `Date, Symbol, Quantity, Avg Cost`.
   - `Avg Cost` is populated directly from `Average cost basis` (not recalculated from `Cost basis total / Quantity`) and formatted without `$` or commas; missing/token `Average cost basis` (e.g., `--`) becomes `""`.
   - No duplicate `Average cost basis` column remains in output.

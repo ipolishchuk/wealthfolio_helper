@@ -202,6 +202,37 @@ def format_decimal(value: Decimal | None) -> str:
     return text
 
 
+def is_valid_cusip(value: Any) -> bool:
+    """Return ``True`` if ``value`` is a valid 9-character CUSIP (including check digit)."""
+    if value is None:
+        return False
+    text = str(value).strip().upper()
+    if len(text) != 9 or not text[8].isdigit():
+        return False
+
+    total = 0
+    for idx, ch in enumerate(text[:8]):
+        if "0" <= ch <= "9":
+            val = ord(ch) - ord("0")
+        elif "A" <= ch <= "Z":
+            val = ord(ch) - ord("A") + 10
+        elif ch == "*":
+            val = 36
+        elif ch == "@":
+            val = 37
+        elif ch == "#":
+            val = 38
+        else:
+            return False
+
+        if idx % 2 == 1:
+            val *= 2
+        total += (val // 10) + (val % 10)
+
+    expected_check = (10 - (total % 10)) % 10
+    return int(text[8]) == expected_check
+
+
 def calc_avg_cost(
     cost_basis: Any,
     quantity: Any,

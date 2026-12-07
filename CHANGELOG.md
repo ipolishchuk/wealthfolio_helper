@@ -2,6 +2,18 @@
 
 All notable changes to the Brokerage Positions Statement Preprocessor are documented in this file.
 
+## [2.0.1] - 2026-12-06
+
+### Added
+- **Generic CUSIP Validation (`core.py`)**:
+  - Added `core.is_valid_cusip()` implementing 9-character format and Mod-10 check-digit validation for reuse across providers.
+- **Fidelity Bond Treatment (`providers/fidelity.py`)**:
+  - Added configurable bond identification (`bond_substrings` defaulting to `["UNITED STATES TREAS "]`, `bond_price_divisor = Decimal("100")`, `bond_case_insensitive = False`) requiring both a valid 9-character CUSIP `Symbol` and a matching `Description` substring.
+  - Added per-$100 face-value `Price` normalization (dividing by `100` via `Decimal`) and `Avg Cost` calculation (`Cost basis total / Quantity`) via `core.calc_avg_cost()` for qualifying bonds, while preserving `Quantity` unchanged.
+- **Tests & Documentation**:
+  - Added `TestFidelityBondTreatment` unit tests in `tests/test_fidelity.py` and `TestCusipValidation` for `core.is_valid_cusip()`.
+  - Updated `prompts/01_build_shared_core.md`, `prompts/05_build_fidelity_provider.md`, and `README.md`.
+
 ## [2.0.0] - 2026-12-06
 
 ### Added

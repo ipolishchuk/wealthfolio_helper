@@ -7,6 +7,7 @@ import logging
 import re
 from copy import deepcopy
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,10 @@ from core import (
     FnameInfo,
     HeaderInfo,
     ProcessedStatement,
+    calc_avg_cost,
     format_decimal,
     is_missing_token,
+    is_valid_cusip,
     parse_decimal,
 )
 
@@ -53,6 +56,9 @@ _FIDELITY_CONFIG: dict[str, Any] = {
         "FDIC-INSURED DEPOSIT SWEEP",
     ],
     "sweep_symbol_prefix": "CORE",
+    "bond_substrings": ["UNITED STATES TREAS "],
+    "bond_price_divisor": Decimal("100"),
+    "bond_case_insensitive": False,
     "missing_tokens": ["--", "N/A", "n/a"],
 }
 
@@ -400,6 +406,77 @@ def _is_cash_position(
     return False
 
 
+def _is_qualifying_bond(
+    raw_symbol: str,
+    raw_desc: str,
+    cfg: dict[str, Any],
+) -> bool:
+    """Return True only when Symbol is a valid 9-char CUSIP and Description matches bond_substrings."""
+    if not is_valid_cusip(raw_symbol):
+        return False
+
+    substrings: list[str] = list(cfg.get("bond_substrings", []))
+    if not substrings:
+        return False
+
+    case_insensitive = bool(cfg.get("bond_case_insensitive", False))
+    haystack = raw_desc.lower() if case_insensitive else raw_desc
+
+    for sub in substrings:
+        needle = sub.lower() if case_insensitive else sub
+        if needle and needle in haystack:
+            return True
+
+    return False
+
+
+def _normalize_bond_price(
+    raw_price: str,
+    divisor: Decimal,
+    missing_tokens: list[str],
+    fname: str,
+    acct_label: str,
+    symbol: str,
+    row_num: int,
+    logger: logging.Logger,
+) -> tuple[str, str | None]:
+    """Divide Fidelity bond price by divisor (e.g. 100) using Decimal without losing precision.
+
+    Returns ``(formatted_price_or_raw_fallback, formatted_price_or_None)``.
+    """
+    price_dec = parse_decimal(raw_price, extra_missing=missing_tokens)
+    if price_dec is None or divisor.is_zero() or not divisor.is_finite():
+        logger.warning(
+            "%s row %d (%s) [%s]: Invalid or missing Bond Price %r; preserving raw Price.",
+            fname,
+            row_num,
+            acct_label,
+            symbol,
+            raw_price,
+        )
+        return raw_price, None
+
+    try:
+        normalized_dec = price_dec / divisor
+        if not normalized_dec.is_finite():
+            raise InvalidOperation("Non-finite normalized bond price")
+        formatted = format_decimal(normalized_dec)
+        if not formatted:
+            raise InvalidOperation("Empty formatted normalized bond price")
+        return formatted, formatted
+    except (InvalidOperation, ArithmeticError, ZeroDivisionError) as exc:
+        logger.warning(
+            "%s row %d (%s) [%s]: Failed to normalize Bond Price %r (%s); preserving raw Price.",
+            fname,
+            row_num,
+            acct_label,
+            symbol,
+            raw_price,
+            exc,
+        )
+        return raw_price, None
+
+
 def process_statements(
     finfo: FnameInfo,
     cfg: dict[str, Any],
@@ -432,11 +509,13 @@ def process_statements(
     src_qty_col = str(cfg["src_qty"])
     src_price_col = str(cfg["src_price"])
     src_mkt_val_col = str(cfg["src_mkt_val"])
+    src_cost_basis_col = str(cfg["src_cost_basis"])
     src_avg_cost_col = str(cfg["src_avg_cost"])
 
     excluded_set: set[str] = {
         str(sym).strip() for sym in cfg.get("excluded_symbols", []) if str(sym).strip()
     }
+    bond_divisor = Decimal(str(cfg.get("bond_price_divisor", Decimal("100"))))
     missing_tokens: list[str] = list(cfg.get("missing_tokens", ["", "--", "N/A", "n/a"]))
 
     acct_num_idx = col_map[src_acct_num_col]
@@ -444,7 +523,9 @@ def process_statements(
     sym_idx = col_map[src_symbol_col]
     desc_idx = col_map[src_desc_col]
     qty_idx = col_map[src_qty_col]
+    price_idx = col_map[src_price_col]
     mkt_val_idx = col_map[src_mkt_val_col]
+    cost_basis_idx = col_map[src_cost_basis_col]
     avg_cost_idx = col_map[src_avg_cost_col]
 
     header_width = len(raw_headers)
@@ -512,7 +593,9 @@ def process_statements(
 
         raw_desc = get_raw(desc_idx)
         raw_qty = get_raw(qty_idx)
+        raw_price = get_raw(price_idx)
         raw_mkt_val = get_raw(mkt_val_idx)
+        raw_cost_basis = get_raw(cost_basis_idx)
         raw_avg_cost = get_raw(avg_cost_idx)
 
         # 7. Handle cash rows (money market and FDIC-insured deposit sweep).
@@ -551,12 +634,15 @@ def process_statements(
             grouped_rows.setdefault((raw_acct_name, last4), []).append(out_row)
             continue
 
-        # 8. Non-cash positions: format Quantity and copy/format Average cost basis directly.
+        # Parse quantity for non-cash rows.
         qty_dec = parse_decimal(raw_qty, extra_missing=missing_tokens)
         if qty_dec is not None:
-            out_row[COL_QTY] = format_decimal(qty_dec)
+            qty_formatted = format_decimal(qty_dec)
+            out_row[COL_QTY] = qty_formatted
+            qty_for_avg: Any = qty_formatted
         else:
             out_row[COL_QTY] = ""
+            qty_for_avg = raw_qty
             logger.warning(
                 "%s row %d (%s) [%s]: Missing or invalid %s (%r); leaving %s blank.",
                 fname,
@@ -568,6 +654,45 @@ def process_statements(
                 COL_QTY,
             )
 
+        # 8. Qualifying Bond identification and normalization.
+        if _is_qualifying_bond(raw_symbol, raw_desc, cfg):
+            norm_price_str, normalized_dec_str = _normalize_bond_price(
+                raw_price=raw_price,
+                divisor=bond_divisor,
+                missing_tokens=missing_tokens,
+                fname=fname,
+                acct_label=acct_label,
+                symbol=raw_symbol,
+                row_num=row_num,
+                logger=logger,
+            )
+            out_row[COL_PRICE] = norm_price_str
+            out_row[COL_AVG_COST] = calc_avg_cost(
+                cost_basis=raw_cost_basis,
+                quantity=qty_for_avg,
+                fname=fname,
+                symbol=raw_symbol,
+                row_num=row_num,
+                logger=logger,
+            )
+            logger.debug(
+                "%s row %d (%s) [%s]: Bond normalized | orig_qty=%r, qty_out=%r, "
+                "orig_price=%r, norm_price=%r, cost_basis=%r, avg_cost=%r",
+                fname,
+                row_num,
+                acct_label,
+                raw_symbol,
+                raw_qty,
+                out_row[COL_QTY],
+                raw_price,
+                normalized_dec_str if normalized_dec_str is not None else out_row[COL_PRICE],
+                raw_cost_basis,
+                out_row[COL_AVG_COST],
+            )
+            grouped_rows.setdefault((raw_acct_name, last4), []).append(out_row)
+            continue
+
+        # 9. Non-bond, non-cash positions: copy/format Average cost basis directly.
         if is_missing_token(raw_avg_cost, extra_missing=missing_tokens):
             out_row[COL_AVG_COST] = ""
         else:

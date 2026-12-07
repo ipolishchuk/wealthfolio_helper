@@ -323,5 +323,16 @@ class TestAtomicWriteAndPipeline(unittest.TestCase):
             self.assertEqual(out_log, out_dbg)
 
 
+class TestCusipValidation(unittest.TestCase):
+    def test_valid_cusips(self) -> None:
+        for cusip in ("037833100", "594918104", "912828ZT0", "912828YV6", "912810TT5", " 912828zt0 "):
+            with self.subTest(cusip=cusip):
+                self.assertTrue(core.is_valid_cusip(cusip))
+
+    def test_invalid_cusips(self) -> None:
+        for bad in (None, "", "AAPL", "912828ZT1", "912828ZT00", "12345678X", "912828$T0"):
+            with self.subTest(bad=bad):
+                self.assertFalse(core.is_valid_cusip(bad))
+
 if __name__ == "__main__":
     unittest.main()
