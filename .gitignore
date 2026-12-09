@@ -1,7 +1,9 @@
 Schwab
 Fidelity
+IBKR
 *.csv
 *.swp
 .DS_Store
 *.bak
 *.orig
+*.pyc

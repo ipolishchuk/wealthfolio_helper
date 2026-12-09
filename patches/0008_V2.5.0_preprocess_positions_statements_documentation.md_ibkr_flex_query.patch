@@ -1,0 +1,71 @@
+diff --git a/doc/preprocess_positions_statements_documentation.md b/doc/preprocess_positions_statements_documentation.md
+--- a/doc/preprocess_positions_statements_documentation.md
++++ b/doc/preprocess_positions_statements_documentation.md
+@@ -139,4 +139,65 @@
+    ```
+ 3. **Add unit and integration tests** under `tests/` covering filename parsing, header validation, layout quirks, and row transformations.
+ 
+-No modifications to `core.py` are required.
+\ No newline at end of file
++No modifications to `core.py` are required.
++
++---
++
++## 6. Creating the IBKR Activity Flex Query
++
++IBKR does not include cash balances inside the **Open Positions** section. To export both equity positions and cash balances per account in a single CSV file, enable two sections in one **Activity Flex Query**. IBKR will output them as separate blocks in the same file, with each row tagged by account.
++
++### Step 1: Start the Query (Fastest via "Configure with AI")
++
++1. Log in to the IBKR Client Portal and go to **Performance & Reports** → **Flex Queries**.
++2. Click **Configure with AI** in the page header.
++3. Paste the following prompt and click **Generate Flex Query**:
++
++```text
++Net Asset Value (NAV) in Base:
++Fields: Report Date, Currency, Cash, Account ID, Account Alias
++
++Open Positions:
++Fields: Report Date, Symbol, Quantity, Cost Basis Price, Account ID, Account Alias
++```
++
++*(Prefer manual setup? Skip Step 1 and click the **+** icon next to **Activity Flex Query** instead.)*
++
++### Step 2: Verify and Finalize Settings Manually
++
++Open the generated query (or your new manual query) and confirm every setting matches the configuration below.
++
++**Query Name:** `Positions For All Accounts`
++
++#### Sections
++1. **Net Asset Value (NAV) in Base**
++   - **Fields (in order):** `Report Date`, `Currency`, `Cash`, `Account ID`, `Account Alias`
++   - **Options:** Enable **Exclude prior report date** and **Exclude long and short breakout**, then click **Save**.
++2. **Open Positions**
++   - **Fields (in order):** `Report Date`, `Symbol`, `Quantity`, `Cost Basis Price`, `Account ID`, `Account Alias` *(optional: `Mark Price`)*
++   - **Options:** Select **Summary** (leave **Lot** unselected), then click **Save**.
++
++#### Delivery Configuration
++| Setting | Value |
++| :--- | :--- |
++| Format | `CSV` |
++| Period | `Last Business Day` |
++| Include header and trailer records | `No` |
++| Include column headers | `Yes` |
++| Display single column header row | `No` |
++| Include section code and line descriptor | `No` |
++
++#### General Configuration
++| Setting | Value |
++| :--- | :--- |
++| Date Format | `yyyyMMdd` |
++| Time Format | `HHmmss` |
++| Date/Time Separator | Single space (`' '`) |
++| Profit and Loss | `Default` |
++| Include Offsetting Trade/Cancel Pairs | `No` |
++| Include Currency Rates | `No` |
++| Include Audit Trail Fields | `No` |
++| Display Account Alias in Place of Account ID | `No` |
++| Breakout by Day | `No` |
++
++Click **Continue**, review the summary, and save the query.

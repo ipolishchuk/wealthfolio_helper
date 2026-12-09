@@ -2,6 +2,23 @@
 
 All notable changes to the Brokerage Positions Statement Preprocessor are documented in this file.
 
+## [2.5.0] - 2026-12-09
+
+### Added
+- **Interactive Brokers (IBKR) Provider (`providers/ibkr.py`)**:
+  - Added full support for IBKR multi-account, multi-section (Cash and Equity) CSV exports via `process_statements`.
+  - Parses interleaved Cash and Equity blocks by trimmed header names, ignoring blank separator lines and validating per-section header width, blank filler columns, duplicate headers, ambiguous Cash/Equity headers, and synthesized output column collisions (`Date`, `Avg Cost`, `Price`).
+  - Extracts account identity from `AccountAlias` (falling back to trimmed `ClientAccountID`) and last 3 alphanumeric characters of `ClientAccountID` (`acct_suffix=None`), emitting `<input_stem>_<acct_name>_<last3>_preprocessed.csv`.
+  - Validates `ReportDate` as calendar `YYYYMMDD` -> ISO `YYYY-MM-DD` and enforces a single `ReportDate` per input file.
+  - Normalizes Cash rows (`CurrencyPrimary` matching `^[A-Z]{3}$`, max 1 per account) to `$CASH`, `Quantity = Cash`, `Price = 1`, `Avg Cost = ""`, and cleared `Cash`.
+  - Promotes `CostBasisPrice` directly to `Avg Cost` (without recalculation), maps optional `MarkPrice` to `Price` (always emitting `Price` in the schema), leaves bonds unmodified, and retains remaining non-ignored columns deterministically.
+- **Provider Registration & CLI**:
+  - Registered `IBKR` in `providers/__init__.py` and exported `"ibkr"` in `__all__`.
+  - Updated CLI `--help` text in `preprocess_positions_statements.py` to list `Schwab, Fidelity, IBKR`.
+- **Tests & Documentation**:
+  - Added unit tests in `tests/test_ibkr.py` and end-to-end IBKR integration tests in `tests/test_integration.py`.
+  - Added `prompts/06_add_ibkr_provider.md` and updated `README.md` and `preprocess_positions_statements_documentation.md`.
+
 ## [2.0.1] - 2026-12-06
 
 ### Added

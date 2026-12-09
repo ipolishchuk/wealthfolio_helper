@@ -1,4 +1,4 @@
-"""End-to-end CLI integration tests for Schwab and Fidelity providers."""
+"""End-to-end CLI integration tests for Schwab, Fidelity, and IBKR providers."""
 
 from __future__ import annotations
 
@@ -142,6 +142,111 @@ class TestFidelityIntegration(unittest.TestCase):
             cli.main(["Fidelity", str(self.work_dir), "--verbosity", "DEBUG"]), 0
         )
         self.assertTrue(out_indiv.read_text(encoding="utf-8").endswith(sentinel))
+
+
+class TestIBKRIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.work_dir = Path(self.tmp.name)
+        self.ibkr_dir = self.work_dir / "IBKR"
+        self.ibkr_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_ibkr_multi_account_end_to_end_and_no_overwrite(self) -> None:
+        fixture = "\n".join(
+            [
+                "ReportDate,CurrencyPrimary,Cash,ClientAccountID,AccountAlias",
+                '20261203,USD,"$12,345.67",U1234567,Taxable Main',
+                "",
+                "ClientAccountID,AccountAlias,ReportDate,Symbol,Quantity,CostBasisPrice,MarkPrice",
+                'U1234567,Taxable Main,20261203,AAPL,"1,000",$150.2500,195.50',
+                "U999-8888,,20261203,MSFT,50,310.10,--",
+                "",
+                "AccountAlias,ClientAccountID,Cash,CurrencyPrimary,ReportDate",
+                ",U999-8888,500.00,EUR,20261203",
+            ]
+        )
+        in_file = self.ibkr_dir / "IBKR_Flex_20261203.csv"
+        in_file.write_text(fixture, encoding="utf-8-sig")
+
+        exit_code = cli.main(["IBKR", str(self.work_dir)])
+        self.assertEqual(exit_code, 0)
+
+        out_taxable = (
+            self.ibkr_dir / "IBKR_Flex_20261203_Taxable_Main_567_preprocessed.csv"
+        )
+        out_fallback = (
+            self.ibkr_dir / "IBKR_Flex_20261203_U999-8888_888_preprocessed.csv"
+        )
+        self.assertTrue(out_taxable.exists())
+        self.assertTrue(out_fallback.exists())
+
+        with out_taxable.open(encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            self.assertEqual(reader.fieldnames[:4], core.LEADING_OUT_COLS)
+            self.assertIn("Price", reader.fieldnames)
+            self.assertIn("CurrencyPrimary", reader.fieldnames)
+            self.assertNotIn("CostBasisPrice", reader.fieldnames)
+            self.assertNotIn("MarkPrice", reader.fieldnames)
+            tax_rows = {r["Symbol"]: r for r in reader}
+
+        self.assertEqual(tax_rows["$CASH"]["Date"], "2026-12-03")
+        self.assertEqual(tax_rows["$CASH"]["Quantity"], "12345.67")
+        self.assertEqual(tax_rows["$CASH"]["Price"], "1")
+        self.assertEqual(tax_rows["$CASH"]["Avg Cost"], "")
+        self.assertEqual(tax_rows["$CASH"]["Cash"], "")
+        self.assertEqual(tax_rows["$CASH"]["CurrencyPrimary"], "USD")
+
+        self.assertEqual(tax_rows["AAPL"]["Quantity"], "1000")
+        self.assertEqual(tax_rows["AAPL"]["Avg Cost"], "150.25")
+        self.assertEqual(tax_rows["AAPL"]["Price"], "195.5")
+        self.assertEqual(tax_rows["AAPL"]["CurrencyPrimary"], "")
+
+        with out_fallback.open(encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            fb_rows = {r["Symbol"]: r for r in reader}
+
+        self.assertEqual(fb_rows["MSFT"]["Avg Cost"], "310.1")
+        self.assertEqual(fb_rows["MSFT"]["Price"], "")
+        self.assertEqual(fb_rows["$CASH"]["Quantity"], "500")
+        self.assertEqual(fb_rows["$CASH"]["CurrencyPrimary"], "EUR")
+
+        # Verify DEBUG mode works identically and existing outputs are not overwritten.
+        sentinel = "#no-overwrite\n"
+        out_taxable.write_text(
+            out_taxable.read_text(encoding="utf-8") + sentinel, encoding="utf-8"
+        )
+        self.assertEqual(
+            cli.main(["IBKR", str(self.work_dir), "--verbosity", "DEBUG"]), 0
+        )
+        self.assertTrue(out_taxable.read_text(encoding="utf-8").endswith(sentinel))
+
+    def test_ibkr_without_mark_price_column(self) -> None:
+        fixture = "\n".join(
+            [
+                "ReportDate,Symbol,Quantity,CostBasisPrice,ClientAccountID,AccountAlias",
+                "20261203,VTI,10,220.45,U2222222,EqOnly",
+            ]
+        )
+        in_file = self.ibkr_dir / "IBKR_NoMark.csv"
+        in_file.write_text(fixture, encoding="utf-8")
+
+        self.assertEqual(cli.main(["IBKR", str(self.work_dir)]), 0)
+        out_file = self.ibkr_dir / "IBKR_NoMark_EqOnly_222_preprocessed.csv"
+        self.assertTrue(out_file.exists())
+
+        with out_file.open(encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            self.assertEqual(reader.fieldnames[:4], core.LEADING_OUT_COLS)
+            self.assertIn("Price", reader.fieldnames)
+            rows = list(reader)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Symbol"], "VTI")
+        self.assertEqual(rows[0]["Avg Cost"], "220.45")
+        self.assertEqual(rows[0]["Price"], "")
 
 
 if __name__ == "__main__":

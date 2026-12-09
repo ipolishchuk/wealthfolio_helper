@@ -1,0 +1,333 @@
+diff --git a/providers/__init__.py b/providers/__init__.py
+--- a/providers/__init__.py
++++ b/providers/__init__.py
+@@ -29,4 +29,4 @@
+     return provider
+ 
+ 
+-__all__ = ["get_provider", "schwab", "fidelity"]
++__all__ = ["get_provider", "schwab", "fidelity", "ibkr"]
+diff --git a/preprocess_positions_statements.py b/preprocess_positions_statements.py
+--- a/preprocess_positions_statements.py
++++ b/preprocess_positions_statements.py
+@@ -19,7 +19,7 @@
+     )
+     parser.add_argument(
+         "provider",
+-        help="Brokerage provider name (e.g., Schwab, Fidelity).",
++        help="Brokerage provider name (e.g., Schwab, Fidelity, IBKR).",
+     )
+     parser.add_argument(
+         "work_dir",
+diff --git a/tests/test_integration.py b/tests/test_integration.py
+--- a/tests/test_integration.py
++++ b/tests/test_integration.py
+@@ -1,4 +1,4 @@
+-"""End-to-end CLI integration tests for Schwab and Fidelity providers."""
++"""End-to-end CLI integration tests for Schwab, Fidelity, and IBKR providers."""
+ 
+ from __future__ import annotations
+ 
+@@ -144,5 +144,110 @@
+         self.assertTrue(out_indiv.read_text(encoding="utf-8").endswith(sentinel))
+ 
+ 
++class TestIBKRIntegration(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = tempfile.TemporaryDirectory()
++        self.work_dir = Path(self.tmp.name)
++        self.ibkr_dir = self.work_dir / "IBKR"
++        self.ibkr_dir.mkdir(parents=True, exist_ok=True)
++
++    def tearDown(self) -> None:
++        self.tmp.cleanup()
++
++    def test_ibkr_multi_account_end_to_end_and_no_overwrite(self) -> None:
++        fixture = "\n".join(
++            [
++                "ReportDate,CurrencyPrimary,Cash,ClientAccountID,AccountAlias",
++                '20261203,USD,"$12,345.67",U1234567,Taxable Main',
++                "",
++                "ClientAccountID,AccountAlias,ReportDate,Symbol,Quantity,CostBasisPrice,MarkPrice",
++                'U1234567,Taxable Main,20261203,AAPL,"1,000",$150.2500,195.50',
++                "U999-8888,,20261203,MSFT,50,310.10,--",
++                "",
++                "AccountAlias,ClientAccountID,Cash,CurrencyPrimary,ReportDate",
++                ",U999-8888,500.00,EUR,20261203",
++            ]
++        )
++        in_file = self.ibkr_dir / "IBKR_Flex_20261203.csv"
++        in_file.write_text(fixture, encoding="utf-8-sig")
++
++        exit_code = cli.main(["IBKR", str(self.work_dir)])
++        self.assertEqual(exit_code, 0)
++
++        out_taxable = (
++            self.ibkr_dir / "IBKR_Flex_20261203_Taxable_Main_567_preprocessed.csv"
++        )
++        out_fallback = (
++            self.ibkr_dir / "IBKR_Flex_20261203_U999-8888_888_preprocessed.csv"
++        )
++        self.assertTrue(out_taxable.exists())
++        self.assertTrue(out_fallback.exists())
++
++        with out_taxable.open(encoding="utf-8", newline="") as handle:
++            reader = csv.DictReader(handle)
++            self.assertEqual(reader.fieldnames[:4], core.LEADING_OUT_COLS)
++            self.assertIn("Price", reader.fieldnames)
++            self.assertIn("CurrencyPrimary", reader.fieldnames)
++            self.assertNotIn("CostBasisPrice", reader.fieldnames)
++            self.assertNotIn("MarkPrice", reader.fieldnames)
++            tax_rows = {r["Symbol"]: r for r in reader}
++
++        self.assertEqual(tax_rows["$CASH"]["Date"], "2026-12-03")
++        self.assertEqual(tax_rows["$CASH"]["Quantity"], "12345.67")
++        self.assertEqual(tax_rows["$CASH"]["Price"], "1")
++        self.assertEqual(tax_rows["$CASH"]["Avg Cost"], "")
++        self.assertEqual(tax_rows["$CASH"]["Cash"], "")
++        self.assertEqual(tax_rows["$CASH"]["CurrencyPrimary"], "USD")
++
++        self.assertEqual(tax_rows["AAPL"]["Quantity"], "1000")
++        self.assertEqual(tax_rows["AAPL"]["Avg Cost"], "150.25")
++        self.assertEqual(tax_rows["AAPL"]["Price"], "195.5")
++        self.assertEqual(tax_rows["AAPL"]["CurrencyPrimary"], "")
++
++        with out_fallback.open(encoding="utf-8", newline="") as handle:
++            reader = csv.DictReader(handle)
++            fb_rows = {r["Symbol"]: r for r in reader}
++
++        self.assertEqual(fb_rows["MSFT"]["Avg Cost"], "310.1")
++        self.assertEqual(fb_rows["MSFT"]["Price"], "")
++        self.assertEqual(fb_rows["$CASH"]["Quantity"], "500")
++        self.assertEqual(fb_rows["$CASH"]["CurrencyPrimary"], "EUR")
++
++        # Verify DEBUG mode works identically and existing outputs are not overwritten.
++        sentinel = "#no-overwrite\n"
++        out_taxable.write_text(
++            out_taxable.read_text(encoding="utf-8") + sentinel, encoding="utf-8"
++        )
++        self.assertEqual(
++            cli.main(["IBKR", str(self.work_dir), "--verbosity", "DEBUG"]), 0
++        )
++        self.assertTrue(out_taxable.read_text(encoding="utf-8").endswith(sentinel))
++
++    def test_ibkr_without_mark_price_column(self) -> None:
++        fixture = "\n".join(
++            [
++                "ReportDate,Symbol,Quantity,CostBasisPrice,ClientAccountID,AccountAlias",
++                "20261203,VTI,10,220.45,U2222222,EqOnly",
++            ]
++        )
++        in_file = self.ibkr_dir / "IBKR_NoMark.csv"
++        in_file.write_text(fixture, encoding="utf-8")
++
++        self.assertEqual(cli.main(["IBKR", str(self.work_dir)]), 0)
++        out_file = self.ibkr_dir / "IBKR_NoMark_EqOnly_222_preprocessed.csv"
++        self.assertTrue(out_file.exists())
++
++        with out_file.open(encoding="utf-8", newline="") as handle:
++            reader = csv.DictReader(handle)
++            self.assertEqual(reader.fieldnames[:4], core.LEADING_OUT_COLS)
++            self.assertIn("Price", reader.fieldnames)
++            rows = list(reader)
++
++        self.assertEqual(len(rows), 1)
++        self.assertEqual(rows[0]["Symbol"], "VTI")
++        self.assertEqual(rows[0]["Avg Cost"], "220.45")
++        self.assertEqual(rows[0]["Price"], "")
++
++
+ if __name__ == "__main__":
+     unittest.main()
+\ No newline at end of file
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,11 @@
+ 
+ * **Charles Schwab Support**: Handles Schwab statement headers, layout trimming, empty filler columns, `$CASH` normalization, worthless-equity (`N/A`) filtering, and US Treasury bond price scaling (`/ 100`).
+ 
+-* **Exact Financial Math**: Uses Python's `Decimal` module for all parsing, scaling, and `Avg Cost` (`Cost Basis / Quantity`) calculations—avoiding binary floating-point inaccuracies.
++* **Fidelity Investments Support**: Splits aggregated multi-account CSV exports into per-account outputs, validates trailing `"Date downloaded ..."` footers, normalizes money market and FDIC sweep cash to `$CASH`, promotes `Average cost basis` to `Avg Cost`, and scales qualifying CUSIP US Treasury bond prices (`/ 100`).
++
++* **Interactive Brokers (IBKR) Support**: Parses multi-account, multi-section (Cash & Equity) Flex Query CSV exports, validates `YYYYMMDD` report dates, normalizes cash rows to `$CASH` with `CurrencyPrimary`, promotes `CostBasisPrice` to `Avg Cost`, and maps optional `MarkPrice` to `Price`.
++
++* **Exact Financial Math**: Uses Python's `Decimal` module for all parsing, scaling, and `Avg Cost` calculations—avoiding binary floating-point inaccuracies.
+ 
+ * **Safe Batch Processing**: Processes each CSV independently so one malformed file never halts the batch, and writes outputs atomically via temporary files and hard links so existing files are never overwritten.
+ 
+@@ -20,13 +24,17 @@
+ ├── core.py                              # Provider-independent pipeline & helpers
+ ├── providers/
+ │   ├── __init__.py                      # Provider registry
+-│   └── schwab.py                        # Charles Schwab parser & transformer
++│   ├── schwab.py                        # Charles Schwab parser & transformer
++│   ├── fidelity.py                      # Fidelity Investments parser & transformer
++│   └── ibkr.py                          # Interactive Brokers (IBKR) parser & transformer
+ ├── prompts/                             # Specification prompts used to build the project
+ │   ├── README.md
+ │   ├── 01_build_shared_core.md
+ │   ├── 02_build_schwab_provider.md
+ │   ├── 03_build_cli_and_provider_registry.md
+-│   └── 04_tests_integration_and_final_audit.md
++│   ├── 04_tests_integration_and_final_audit.md
++│   ├── 05_build_fidelity_provider.md
++│   └── 06_add_ibkr_provider.md
+ └── tests/                               # Unit and integration tests
+ 
+ ```
+@@ -37,22 +45,24 @@
+ 
+ ## Quick Start
+ 
+-Place your brokerage CSV exports inside `<work_dir>/<Provider>/` (for example, `./Schwab/`), then run:
++Place your brokerage CSV exports inside `<work_dir>/<Provider>/` (for example, `./Schwab/`, `./Fidelity/`, or `./IBKR/`), then run:
+ 
+ ```
+-# Process files in ./Schwab using default LOG verbosity
++# Process files in ./Schwab, ./Fidelity, or ./IBKR using default LOG verbosity
+ python3 preprocess_positions_statements.py Schwab
++python3 preprocess_positions_statements.py Fidelity
++python3 preprocess_positions_statements.py IBKR
+ 
+ # Specify a custom base working directory and enable DEBUG diagnostics
+-python3 preprocess_positions_statements.py Schwab /path/to/statements --verbosity DEBUG
++python3 preprocess_positions_statements.py IBKR /path/to/statements --verbosity DEBUG
+ 
+ ```
+ 
+ ### Output Naming & Format
+ 
+-* **Output Path**: `<work_dir>/<Provider>/<original_stem>_<AccountType>_<Last3>_preprocessed.csv`
++* **Output Path**: `<work_dir>/<Provider>/<original_stem>_<AccountName>_<Suffix>_preprocessed.csv` (using last 3 account digits/characters for Schwab and IBKR, and last 4 for Fidelity; whitespace and path separators in `<AccountName>` are normalized to `_`).
+ 
+-* **Leading Columns**: `Date, Symbol, Quantity, Avg Cost, Price, ...` (followed by remaining source columns in their original relative order).
++* **Leading Columns**: `Date, Symbol, Quantity, Avg Cost` (followed by remaining source columns in deterministic relative order, always including `Price`).
+ 
+ * **No-Overwrite Guarantee**: If a destination file already exists, it is skipped without modification.
+ 
+@@ -67,6 +77,8 @@
+ # Run a specific test module
+ python3 -m unittest tests/test_core.py -v
+ python3 -m unittest tests/test_schwab.py -v
++python3 -m unittest tests/test_fidelity.py -v
++python3 -m unittest tests/test_ibkr.py -v
+ python3 -m unittest tests/test_integration.py -v
+ 
+ ```
+@@ -77,7 +89,7 @@
+ 
+ Regenerating files from prompts is **not** the primary intended workflow for day-to-day updates or bug fixes. For incremental changes:
+ 
+-1. **Modify the Python code directly** in the relevant module (`core.py`, `providers/schwab.py`, `preprocess_positions_statements.py`, or `tests/`).
++1. **Modify the Python code directly** in the relevant module (`core.py`, `providers/*.py`, `preprocess_positions_statements.py`, or `tests/`).
+ 
+ 2. **Run the `unittest` suite** to verify the change and prevent regressions.
+ 
+@@ -107,8 +119,18 @@
+    * **Files to attach**: All production files (`preprocess_positions_statements.py`, `core.py`, `providers/__init__.py`, `providers/schwab.py`), plus any existing `tests/` files if updating tests.
+    * **Output**: Save the generated test modules (`tests/test_core.py`, `tests/test_schwab.py`, `tests/test_integration.py`) and any targeted audit fixes.
+ 
+-*Note: When regenerating the entire program, run Prompts 1 through 4 sequentially in order. When regenerating a single element, attach its required dependencies as listed above, run only the prompt governing that module, and then run Prompt 4 (or the existing `unittest` suite) to verify integration.*
++5. **Fidelity Provider (`providers/fidelity.py`)**
++   * **Prompt**: `prompts/05_build_fidelity_provider.md`
++   * **Files to attach**: `core.py`, `providers/schwab.py`, `providers/__init__.py`, and `tests/test_integration.py`.
++   * **Output**: Save `providers/fidelity.py`, `tests/test_fidelity.py`, and updated `providers/__init__.py` and `tests/test_integration.py`.
++
++6. **Interactive Brokers Provider (`providers/ibkr.py`)**
++   * **Prompt**: `prompts/06_add_ibkr_provider.md`
++   * **Files to attach**: `core.py`, `providers/schwab.py`, `providers/fidelity.py`, `providers/__init__.py`, and `tests/test_integration.py`.
++   * **Output**: Save `providers/ibkr.py`, `tests/test_ibkr.py`, and updated `providers/__init__.py` and `tests/test_integration.py`.
++
++*Note: When regenerating the entire program, run Prompts 1 through 6 sequentially in order. When regenerating a single element, attach its required dependencies as listed above, run only the prompt governing that module, and then run the `unittest` suite to verify integration.*
+ 
+ ## Documentation
+ 
+-For detailed architecture specs, processing rules, and instructions on adding new brokerage providers, see [`DOCUMENTATION.md`](DOCUMENTATION.md).
+\ No newline at end of file
++For detailed architecture specs, processing rules, and instructions on adding new brokerage providers, see [`preprocess_positions_statements_documentation.md`](preprocess_positions_statements_documentation.md).
+\ No newline at end of file
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,23 @@
+ # Changelog
+ 
+ All notable changes to the Brokerage Positions Statement Preprocessor are documented in this file.
++
++## [2.5.0] - 2026-12-09
++
++### Added
++- **Interactive Brokers (IBKR) Provider (`providers/ibkr.py`)**:
++  - Added full support for IBKR multi-account, multi-section (Cash and Equity) CSV exports via `process_statements`.
++  - Parses interleaved Cash and Equity blocks by trimmed header names, ignoring blank separator lines and validating per-section header width, blank filler columns, duplicate headers, ambiguous Cash/Equity headers, and synthesized output column collisions (`Date`, `Avg Cost`, `Price`).
++  - Extracts account identity from `AccountAlias` (falling back to trimmed `ClientAccountID`) and last 3 alphanumeric characters of `ClientAccountID` (`acct_suffix=None`), emitting `<input_stem>_<acct_name>_<last3>_preprocessed.csv`.
++  - Validates `ReportDate` as calendar `YYYYMMDD` -> ISO `YYYY-MM-DD` and enforces a single `ReportDate` per input file.
++  - Normalizes Cash rows (`CurrencyPrimary` matching `^[A-Z]{3}$`, max 1 per account) to `$CASH`, `Quantity = Cash`, `Price = 1`, `Avg Cost = ""`, and cleared `Cash`.
++  - Promotes `CostBasisPrice` directly to `Avg Cost` (without recalculation), maps optional `MarkPrice` to `Price` (always emitting `Price` in the schema), leaves bonds unmodified, and retains remaining non-ignored columns deterministically.
++- **Provider Registration & CLI**:
++  - Registered `IBKR` in `providers/__init__.py` and exported `"ibkr"` in `__all__`.
++  - Updated CLI `--help` text in `preprocess_positions_statements.py` to list `Schwab, Fidelity, IBKR`.
++- **Tests & Documentation**:
++  - Added unit tests in `tests/test_ibkr.py` and end-to-end IBKR integration tests in `tests/test_integration.py`.
++  - Added `prompts/06_add_ibkr_provider.md` and updated `README.md` and `preprocess_positions_statements_documentation.md`.
+ 
+ ## [2.0.1] - 2026-12-06
+ 
+diff --git a/doc/preprocess_positions_statements_documentation.md b/doc/preprocess_positions_statements_documentation.md
+--- a/doc/preprocess_positions_statements_documentation.md
++++ b/doc/preprocess_positions_statements_documentation.md
+@@ -49,15 +49,16 @@
+   - `is_missing_token`: Case-insensitive matching against blank strings, `MISSING_TOKENS`, and provider-configured tokens.
+   - `parse_decimal`: Strips `$` and `,`, parses finite `Decimal` values, preserves negative signs and zero, and rejects `NaN`/`Infinity`.
+   - `format_decimal`: Formats finite `Decimal` values in plain non-scientific notation, stripping trailing zeros and avoiding `-0`.
++  - `is_valid_cusip`: Validates 9-character CUSIP identifiers using standard Mod-10 check-digit verification.
+   - `calc_avg_cost`: Computes `Cost Basis / Quantity` using `Decimal`, rounded half-up (`ROUND_HALF_UP`) to at most 3 decimal places (`0.001`). Emits row-level warnings and returns `""` when inputs are missing, invalid, or zero.
+-- **Input Discovery (`discover_input_files`)**: Scans `<work_dir>/<Provider>` for `.csv` files sorted lexicographically, ignores `*_preprocessed.csv` files, delegates filename validation to the provider's `parse_filename`, and skips invalid filenames with a warning.
++- **Input Discovery (`discover_input_files`)**: Scans `<work_dir>/<Provider>` for `.csv` files sorted lexicographically, skips `*_preprocessed.csv` files at `DEBUG`, delegates filename validation to the provider's `parse_filename`, and skips invalid filenames with a warning.
+ - **Output Naming & Validation (`build_output_path`, `validate_output_data`)**:
+-  - Constructs `<input_stem>_<acct_name>_<last3>_preprocessed.csv` in the same provider directory.
++  - Constructs `<input_stem>_<acct_name>_<suffix>_preprocessed.csv` in the same provider directory (normalizing whitespace and path separators in `<acct_name>` to `_`, and using `header.acct_suffix` when set or `header.last3` otherwise).
+   - Enforces that the first four columns are `[Date, Symbol, Quantity, Avg Cost]`, `Price` is present, no duplicate column names exist, and every row matches the exact header key set.
+ - **Atomic No-Overwrite Writer (`write_csv_atomic_no_overwrite`)**:
+   - Never overwrites an existing output file (logs `<INPUT_FILENAME> -- Output file already exists` and skips).
+   - Writes UTF-8 CSV (`\n` line endings) to a same-directory temporary file, flushes and calls `os.fsync()`, and atomically links it into place via `os.link()` (handling concurrent creation races safely and always cleaning up the temporary file).
+-- **Pipeline Orchestration (`run_pipeline`, `process_single_file`)**: Processes each valid file independently so a `FileValidationError` in one file does not halt the batch.
++- **Pipeline Orchestration (`run_pipeline`, `process_single_file`)**: Supports both single-statement (`process_statement`) and multi-account (`process_statements`) providers, validates all destination paths and schemas before writing so errors emit no partial outputs, and processes each valid file independently so a `FileValidationError` in one file does not halt the batch.
+ 
+ ### 3.3 `providers/__init__.py` (Provider Registry)
+ - Maps normalized provider names to provider modules (`"schwab"` -> `providers.schwab`, `"fidelity"` -> `providers.fidelity`, `"ibkr"` -> `providers.ibkr`).
+@@ -118,22 +119,24 @@
+ 
+ ## 5. Adding a New Brokerage Provider
+ 
+-To add support for another brokerage (e.g., `Fidelity`):
++To add support for another brokerage (e.g., `Vanguard`):
+ 
+-1. **Create `providers/fidelity.py`** implementing the `ProviderModule` protocol from `core.py`:
+-   - `PROVIDER_NAME = "Fidelity"`
++1. **Create `providers/vanguard.py`** implementing the `ProviderModule` protocol from `core.py`:
++   - `PROVIDER_NAME = "Vanguard"`
+    - `get_config() -> dict[str, Any]`
+    - `parse_filename(path: Path, cfg: Any, logger: logging.Logger) -> FnameInfo | None`
+-   - `process_statement(finfo: FnameInfo, cfg: Any, logger: logging.Logger) -> ProcessedStatement`
+-2. **Register the provider** in `providers/__init__.py`:
++   - `process_statement(finfo: FnameInfo, cfg: Any, logger: logging.Logger) -> ProcessedStatement` (or `process_statements(...) -> list[ProcessedStatement]` for multi-account exports)
++2. **Register the provider** in `providers/__init__.py` (import, `_PROVIDERS`, and `__all__`):
+    ```python
+-   from providers import fidelity, schwab
++   from providers import fidelity, ibkr, schwab, vanguard
+ 
+    _PROVIDERS: dict[str, ModuleType] = {
+        schwab.PROVIDER_NAME.lower(): schwab,
+        fidelity.PROVIDER_NAME.lower(): fidelity,
++       ibkr.PROVIDER_NAME.lower(): ibkr,
++       vanguard.PROVIDER_NAME.lower(): vanguard,
+    }
+    ```
+ 3. **Add unit and integration tests** under `tests/` covering filename parsing, header validation, layout quirks, and row transformations.
+ 
+-No modifications to `core.py` or `preprocess_positions_statements.py` are required.
+\ No newline at end of file
++No modifications to `core.py` are required.
+\ No newline at end of file

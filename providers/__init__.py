@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from types import ModuleType
 
-from providers import fidelity, schwab
+from providers import fidelity, ibkr, schwab
 
 _PROVIDERS: dict[str, ModuleType] = {
     schwab.PROVIDER_NAME.lower(): schwab,
     fidelity.PROVIDER_NAME.lower(): fidelity,
+    ibkr.PROVIDER_NAME.lower(): ibkr,
 }
 
 
@@ -28,4 +29,4 @@ def get_provider(name: str) -> ModuleType:
     return provider
 
 
-__all__ = ["get_provider", "schwab", "fidelity"]
+__all__ = ["get_provider", "schwab", "fidelity", "ibkr"]

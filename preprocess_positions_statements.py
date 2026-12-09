@@ -19,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "provider",
-        help="Brokerage provider name (e.g., Schwab, Fidelity).",
+        help="Brokerage provider name (e.g., Schwab, Fidelity, IBKR).",
     )
     parser.add_argument(
         "work_dir",

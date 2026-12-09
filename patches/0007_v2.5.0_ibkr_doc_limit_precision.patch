@@ -1,0 +1,12 @@
+diff --git a/doc/preprocess_positions_statements_documentation.md b/doc/preprocess_positions_statements_documentation.md
+--- a/doc/preprocess_positions_statements_documentation.md
++++ b/doc/preprocess_positions_statements_documentation.md
+@@ -94,7 +94,7 @@
+ - **Filename Validation (`parse_filename`)**: Accepts any non-whitespace `.csv` stem and returns `FnameInfo(path=path, acct_name="ALL", stmt_date="", stmt_time="00:00:00")`.
+ - **Multi-Section Parsing**: Reads UTF-8 with BOM (`utf-8-sig`), ignores blank lines, and switches between Cash and Equity blocks by matching trimmed header names.
+ - **Account Identity & Dates**: Strips non-alphanumerics from `ClientAccountID` (requiring >= 3 chars) for `last3` (`acct_suffix=None`), uses trimmed `AccountAlias` with fallback to `ClientAccountID`, validates all `ReportDate` values as `YYYYMMDD` -> ISO `YYYY-MM-DD`, and enforces a single `ReportDate` per file.
+-- **Row Transformations**: Converts Cash rows (`CurrencyPrimary` matching `^[A-Z]{3}$`, max 1 per account) to `$CASH` (`Price="1"`, `Avg Cost=""`, `Cash=""`); promotes `CostBasisPrice` directly to `Avg Cost` on Equity rows; maps optional `MarkPrice` -> `Price` (or `""` when absent/missing); retains remaining non-ignored columns deterministically.
++- **Row Transformations**: Converts Cash rows (`CurrencyPrimary` matching `^[A-Z]{3}$`, max 1 per account) to `$CASH` (`Price="1"`, `Avg Cost=""`, `Cash=""`) with `Quantity` rounded half-up (`ROUND_HALF_UP`) to at most 2 decimal places (`Decimal("0.01")`, trailing zeros stripped); promotes `CostBasisPrice` directly to `Avg Cost` on Equity rows rounded half-up (`ROUND_HALF_UP`) to at most 3 decimal places (`core.MAX_AVG_COST_PLACES`, trailing zeros stripped); maps optional `MarkPrice` -> `Price` (or `""` when absent/missing); retains remaining non-ignored columns deterministically.
+ 
+ ---
+ 
